@@ -3,7 +3,7 @@ t3:
   repository: fuyou-lxm/PowerAgent
   project_id: PVT_kwDOExamplePowerAgent
   status_field: Status
-  base_ref: origin/master
+  base_ref: origin/main
   # model_selection:
   #   provider: codex
   #   model: gpt-5.4

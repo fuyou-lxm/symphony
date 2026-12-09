@@ -30,7 +30,7 @@ defmodule SymphonyT3.AssetsTest do
     assert {:ok, %{config: front_matter}} = Core.load_workflow(template_path)
     assert {:ok, config} = Config.from_workflow(front_matter)
     assert config.repository == "fuyou-lxm/PowerAgent"
-    assert config.base_ref == "origin/master"
+    assert config.base_ref == "origin/main"
     assert config.model_selection == nil
     assert config.max_concurrent_agents == 3
     assert config.states.dispatch == ["Todo"]
