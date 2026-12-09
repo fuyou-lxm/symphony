@@ -776,11 +776,23 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     stdin_plan =
       with_group_leader(stdin_io, fn ->
-        CLI.evaluate(["--workflow", ctx.workflow_path, "plan", "--threads", "-"])
+        CLI.evaluate(["--workflow", ctx.workflow_path, "plan", "--threads=-"])
       end)
 
     StringIO.close(stdin_io)
     assert {:ok, %{actions: [%{action: "dispatch", issue_ref: "Acme/PowerAgent#10", tool_calls: [_, _]}]}} = stdin_plan
+
+    {:ok, bad_stdin_io} = StringIO.open("{bad-json")
+
+    bad_stdin_result =
+      with_group_leader(bad_stdin_io, fn ->
+        CLI.evaluate(["--workflow", ctx.workflow_path, "plan", "--threads", "-"])
+      end)
+
+    StringIO.close(bad_stdin_io)
+
+    assert {:error, :invalid_threads, "Threads stdin (-) does not contain valid JSON", %{path: "-"}} =
+             bad_stdin_result
 
     {:ok, eof_io} = StringIO.open("")
 
@@ -790,7 +802,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       end)
 
     StringIO.close(eof_io)
-    assert {:error, :invalid_threads, _, %{path: "-"}} = eof_result
+    assert {:error, :invalid_threads, "Threads stdin (-) does not contain valid JSON", %{path: "-"}} = eof_result
 
     err_leader = spawn_failing_io_leader(:ebadf)
 
@@ -800,6 +812,26 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       end)
 
     assert {:error, :invalid_threads, _, %{path: "-"}} = err_result
+
+    Agent.update(ctx.agent, fn state ->
+      item_11 = project_item("PVTI_11", 11, "Todo", title: "Second dispatch", status_updated_at: "2026-12-09T03:30:00Z")
+      %{state | items: state.items ++ [item_11]}
+    end)
+
+    {:ok, multi_io} = StringIO.open("[]")
+
+    multi_plan =
+      with_group_leader(multi_io, fn ->
+        CLI.evaluate(["--workflow", ctx.workflow_path, "plan", "--threads", "-"])
+      end)
+
+    StringIO.close(multi_io)
+
+    assert {:ok, %{actions: [dispatch_10, dispatch_11]}} = multi_plan
+    assert dispatch_10.issue_ref == "Acme/PowerAgent#10"
+    assert dispatch_11.issue_ref == "Acme/PowerAgent#11"
+    assert String.contains?(hd(dispatch_10.tool_calls).arguments["message"], "Acme/PowerAgent#10")
+    assert String.contains?(hd(dispatch_11.tool_calls).arguments["message"], "Acme/PowerAgent#11")
 
     assert {:ok, %{ref: "Acme/PowerAgent#10", attempt: nil, prompt: prompt_first}} =
              CLI.evaluate(["--workflow", ctx.workflow_path, "prompt", "Acme/PowerAgent#10"])

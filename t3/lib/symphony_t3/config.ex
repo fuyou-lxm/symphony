@@ -253,11 +253,32 @@ defmodule SymphonyT3.Config do
   end
 
   defp parse_model_options(nil), do: {:ok, nil}
-  defp parse_model_options(options) when is_map(options), do: {:ok, options}
+
+  defp parse_model_options(options) when is_map(options) and not is_struct(options) do
+    if valid_json_object?(options) do
+      {:ok, options}
+    else
+      {:error, :invalid_config, "t3.model_selection.options must be a JSON-encodable object with non-empty string keys",
+       %{field: "t3.model_selection.options"}}
+    end
+  end
 
   defp parse_model_options(_) do
     {:error, :invalid_config, "t3.model_selection.options must be a map", %{field: "t3.model_selection.options"}}
   end
+
+  defp valid_json_object?(map) when is_map(map) and not is_struct(map) do
+    Enum.all?(map, fn {k, v} ->
+      is_binary(k) and String.trim(k) != "" and valid_json_value?(v)
+    end)
+  end
+
+  defp valid_json_object?(_), do: false
+
+  defp valid_json_value?(v) when is_binary(v) or is_number(v) or is_boolean(v) or is_nil(v), do: true
+  defp valid_json_value?(v) when is_list(v), do: Enum.all?(v, &valid_json_value?/1)
+  defp valid_json_value?(v) when is_map(v), do: valid_json_object?(v)
+  defp valid_json_value?(_), do: false
 
   defp build_model_selection(model, provider, instance_id, options) do
     %{"model" => model}
@@ -284,6 +305,7 @@ defmodule SymphonyT3.Config do
     with {:ok, source} <- extract_states_source(t3),
          {:ok, parsed_lists} <- parse_all_state_lists(source),
          :ok <- ensure_non_empty_dispatch(parsed_lists),
+         :ok <- ensure_resume_has_in_progress(parsed_lists),
          {:ok, state_roles} <- build_state_roles(parsed_lists) do
       {:ok, {Map.new(parsed_lists), state_roles}}
     end
@@ -340,6 +362,19 @@ defmodule SymphonyT3.Config do
 
       _ ->
         :ok
+    end
+  end
+
+  defp ensure_resume_has_in_progress(parsed_lists) do
+    resume_states = Keyword.fetch!(parsed_lists, :resume)
+    in_progress_states = Keyword.fetch!(parsed_lists, :in_progress)
+
+    if resume_states != [] and in_progress_states == [] do
+      {:error, :invalid_config,
+       "t3.states.in_progress must contain at least one state when t3.states.resume is configured",
+       %{field: "t3.states.in_progress"}}
+    else
+      :ok
     end
   end
 

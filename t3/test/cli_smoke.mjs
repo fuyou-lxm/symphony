@@ -292,6 +292,10 @@ Broken {{ missing_var }}
   ]);
   assert.equal(plan1.body.data.actions[1].client_request_id, 'resume:Acme/PowerAgent#2:2026-12-09T05:00:00Z');
   assert.equal(plan1.body.data.actions[1].tool_calls[0].tool, 't3_thread_send');
+  assert.ok(
+    plan1.body.data.actions[1].tool_calls[0].arguments.message.includes(`--workflow "${workflowPath}"`),
+    'Expected resume message to include expanded --workflow path'
+  );
   assert.equal(plan1.body.data.actions[2].client_request_id, 'Acme/PowerAgent#1:2026-12-09T04:00:00Z');
   assert.equal(plan1.body.data.actions[2].tool_calls[0].tool, 't3_thread_launch');
   assert.match(plan1.body.data.actions[2].tool_calls[0].arguments.message, /Acme\/PowerAgent#1/);

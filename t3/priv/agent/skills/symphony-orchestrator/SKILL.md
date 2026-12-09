@@ -34,7 +34,7 @@ You are the execution driver for `symphony-t3`. All scheduling policy and tool-c
 
 ## Pinned Thread Schedule & Inbox Rules
 
-- **Pinned `Symphony` thread & interval schedule**: Run the Orchestrator in a pinned `Symphony` thread scheduled every 10–15 minutes via `schedule_task(type: "interval", bindToCurrentThread: true, freshSession: true)`. Interval polling is required because GitHub Projects V2 webhooks do not fire for user-owned projects.
+- **Pinned `Symphony` thread & interval schedule**: Run the Orchestrator in a pinned `Symphony` thread scheduled every 10–15 minutes via `schedule_task(prompt: "...", schedule: {type: "interval", everyMs: 600000}, bindToCurrentThread: true, freshSession: true)` (`everyMs` between `600000` and `900000`). Interval polling is required because GitHub Projects V2 webhooks do not fire for user-owned projects.
 - **No-op ticks**: When `data.actions` is empty, stay silent or emit at most a single compact one-line summary (for example, `Symphony tick: 0 actions (running 1/3)`).
 - **Interactive human commands**: When the human operator asks to check the Inbox, inspect an issue, or forward an instruction to a Run via `t3_thread_send`, always re-read live `t3_thread_list` + `symphony-t3` (`plan --threads -`, `issues list`, or `issues get`) first instead of trusting chat history.
 

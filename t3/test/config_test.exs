@@ -56,7 +56,11 @@ defmodule SymphonyT3.ConfigTest do
           "model" => " gpt-5.4 ",
           "provider" => " codex ",
           "instance_id" => " inst-1 ",
-          "options" => %{"reasoningEffort" => "high"}
+          "options" => %{
+            "reasoningEffort" => "high",
+            "retries" => 2,
+            "nested" => %{"flag" => true, "tags" => ["a", nil]}
+          }
         },
         "max_concurrent_agents" => 4,
         "states" => %{
@@ -81,7 +85,11 @@ defmodule SymphonyT3.ConfigTest do
              "model" => "gpt-5.4",
              "provider" => "codex",
              "instanceId" => "inst-1",
-             "options" => %{"reasoningEffort" => "high"}
+             "options" => %{
+               "reasoningEffort" => "high",
+               "retries" => 2,
+               "nested" => %{"flag" => true, "tags" => ["a", nil]}
+             }
            }
 
     assert config.max_concurrent_agents == 4
@@ -149,7 +157,17 @@ defmodule SymphonyT3.ConfigTest do
                })
              )
 
-    for bad_opts <- ["high", ["a"], 123] do
+    for bad_opts <- [
+          "high",
+          ["a"],
+          123,
+          ~U[2026-12-09 00:00:00Z],
+          %{1 => "a"},
+          %{"" => "a"},
+          %{" " => "a"},
+          %{"nested" => ~U[2026-12-09 00:00:00Z]},
+          %{"bad" => {:tuple, 1}}
+        ] do
       assert {:error, :invalid_config, _, %{field: "t3.model_selection.options"}} =
                Config.from_workflow(
                  valid_front_matter(%{"model_selection" => %{"model" => "gpt-5.4", "options" => bad_opts}})
@@ -212,6 +230,11 @@ defmodule SymphonyT3.ConfigTest do
 
     assert {:error, :invalid_config, _, %{field: "t3.states.dispatch"}} =
              Config.from_workflow(valid_front_matter(%{"states" => %{"dispatch" => []}}))
+
+    assert {:error, :invalid_config, _, %{field: "t3.states.in_progress"}} =
+             Config.from_workflow(
+               valid_front_matter(%{"states" => %{"dispatch" => ["Todo"], "in_progress" => [], "resume" => ["Rework"]}})
+             )
 
     assert {:error, :invalid_config, _, %{state: "todo"}} =
              Config.from_workflow(valid_front_matter(%{"states" => %{"dispatch" => ["Todo"], "terminal" => ["todo"]}}))

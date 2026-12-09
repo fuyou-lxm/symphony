@@ -35,8 +35,14 @@ defmodule SymphonyT3.Plan do
           arguments: map()
         }
 
+  @type action :: %{
+          required(:action) => String.t(),
+          optional(:tool_calls) => [tool_call()],
+          optional(atom()) => term()
+        }
+
   @type result :: %{
-          actions: [map()],
+          actions: [action()],
           summary: %{
             running: non_neg_integer(),
             max_concurrent_agents: pos_integer(),
@@ -57,7 +63,7 @@ defmodule SymphonyT3.Plan do
   end
 
   def parse_threads(%{"threads" => raw_threads} = wrapper, %Config{} = config) when is_list(raw_threads) do
-    with {:ok, current_thread_id} <- parse_current_thread_id(Map.get(wrapper, "currentThreadId")) do
+    with {:ok, current_thread_id} <- parse_current_thread_id(wrapper) do
       parse_thread_entries(raw_threads, current_thread_id, config)
     end
   end
@@ -105,18 +111,26 @@ defmodule SymphonyT3.Plan do
     }
   end
 
-  @spec attach_tool_calls(result(), %{String.t() => String.t()}, Config.t()) :: result()
-  def attach_tool_calls(%{actions: actions} = plan, rendered_prompts, %Config{} = config)
-      when is_list(actions) and is_map(rendered_prompts) do
-    %{plan | actions: Enum.map(actions, &attach_action_tool_calls(&1, rendered_prompts, config))}
+  @spec attach_tool_calls(result(), %{String.t() => String.t()}, Config.t(), keyword()) :: result()
+  def attach_tool_calls(%{actions: actions} = plan, rendered_prompts, %Config{} = config, opts \\ [])
+      when is_list(actions) and is_map(rendered_prompts) and is_list(opts) do
+    workflow_path = Keyword.get(opts, :workflow_path)
+    %{plan | actions: Enum.map(actions, &attach_action_tool_calls(&1, rendered_prompts, config, workflow_path))}
   end
 
-  defp parse_current_thread_id(nil), do: {:ok, nil}
-  defp parse_current_thread_id(id) when is_binary(id), do: {:ok, String.trim(id)}
-
-  defp parse_current_thread_id(_) do
-    {:error, :invalid_threads, "currentThreadId must be a string when provided", %{}}
+  defp parse_current_thread_id(wrapper) do
+    with {:ok, maybe_id} <- extract_dual_optional_string(wrapper, "current_thread_id", "currentThreadId", %{}) do
+      validate_current_thread_id(maybe_id)
+    end
   end
+
+  defp validate_current_thread_id(nil), do: {:ok, nil}
+
+  defp validate_current_thread_id("") do
+    {:error, :invalid_threads, "current_thread_id/currentThreadId must be a non-empty string when provided", %{}}
+  end
+
+  defp validate_current_thread_id(id), do: {:ok, id}
 
   defp parse_thread_entries(raw_threads, current_thread_id, config) do
     raw_threads
@@ -529,7 +543,7 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp attach_action_tool_calls(%{action: "dispatch"} = action, rendered_prompts, config) do
+  defp attach_action_tool_calls(%{action: "dispatch"} = action, rendered_prompts, config, _workflow_path) do
     workspace_strategy =
       %{"type" => "worktree", "startFromOrigin" => true}
       |> maybe_put_arg("baseRef", config.base_ref)
@@ -551,40 +565,56 @@ defmodule SymphonyT3.Plan do
     Map.put(action, :tool_calls, tool_calls)
   end
 
-  defp attach_action_tool_calls(%{action: "resume"} = action, _rendered_prompts, config) do
+  defp attach_action_tool_calls(%{action: "resume"} = action, _rendered_prompts, config, workflow_path) do
     send_args = %{
       "threadId" => action.thread_id,
       "mode" => "queue",
       "clientRequestId" => action.client_request_id,
-      "message" => build_resume_message(action, config)
+      "message" => build_resume_message(action, config, workflow_path)
     }
 
     Map.put(action, :tool_calls, [%{tool: "t3_thread_send", arguments: send_args}])
   end
 
-  defp attach_action_tool_calls(%{action: "release"} = action, _rendered_prompts, _config) do
+  defp attach_action_tool_calls(%{action: "release"} = action, _rendered_prompts, _config, _workflow_path) do
     organize_args = %{"threadId" => action.thread_id, "action" => "archive"}
     Map.put(action, :tool_calls, [%{tool: "t3_thread_organize", arguments: organize_args}])
   end
 
-  defp attach_action_tool_calls(%{action: "report"} = action, _rendered_prompts, _config) do
+  defp attach_action_tool_calls(%{action: "report"} = action, _rendered_prompts, _config, _workflow_path) do
     Map.put(action, :tool_calls, [])
   end
 
-  defp build_resume_message(action, config) do
-    in_progress_state = List.first(config.states.in_progress) || "In Progress"
-    review_state = List.first(config.states.hold) || "In Review"
+  defp build_resume_message(action, config, workflow_path) do
+    in_progress_state = List.first(config.states.in_progress)
+    next_state = List.first(config.states.hold) || List.first(config.states.terminal)
+    cli_prefix = resume_cli_prefix(workflow_path)
+
+    step_three =
+      if is_binary(next_state) do
+        """
+        3. Once verification passes, transition the issue to #{next_state}:
+           #{cli_prefix} issue status "#{action.issue_ref}" --from "#{in_progress_state}" --to "#{next_state}"
+        """
+      else
+        "3. Once verification passes, report completion in T3.\n"
+      end
 
     """
     Issue #{action.issue_ref} entered #{action.status}.
-    1. Before editing code, claim #{in_progress_state} (stop immediately on exit code 3 or 5):
-       symphony-t3 issue status "#{action.issue_ref}" --from "#{action.status}" --to "#{in_progress_state}"
+    1. Before editing code, claim #{in_progress_state} (stop immediately on exit code 3 or 5; use the Machine A symphony-t3 binary path from the initial BRIEF if not on PATH):
+       #{cli_prefix} issue status "#{action.issue_ref}" --from "#{action.status}" --to "#{in_progress_state}"
     2. Complete the requested rework in this worktree.
-    3. Once verification passes, transition the issue to #{review_state}:
-       symphony-t3 issue status "#{action.issue_ref}" --from "#{in_progress_state}" --to "#{review_state}"
+    #{String.trim_trailing(step_three)}
     """
     |> String.trim()
   end
+
+  defp resume_cli_prefix(workflow_path) when is_binary(workflow_path) and workflow_path != "" do
+    ~s(symphony-t3 --workflow "#{workflow_path}")
+  end
+
+  defp resume_cli_prefix(_), do: "symphony-t3"
 
   defp maybe_put_arg(map, _key, nil), do: map
   defp maybe_put_arg(map, key, value), do: Map.put(map, key, value)

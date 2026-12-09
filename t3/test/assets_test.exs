@@ -23,7 +23,7 @@ defmodule SymphonyT3.AssetsTest do
 
     assert String.contains?(
              skill_body,
-             ~s[schedule_task(type: "interval", bindToCurrentThread: true, freshSession: true)]
+             ~s[schedule_task(prompt: "...", schedule: {type: "interval", everyMs: 600000}, bindToCurrentThread: true, freshSession: true)]
            )
 
     template_path = Path.expand("../priv/agent/templates/WORKFLOW.poweragent.md", __DIR__)

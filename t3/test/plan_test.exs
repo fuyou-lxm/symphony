@@ -129,6 +129,17 @@ defmodule SymphonyT3.PlanTest do
            ]
 
     assert {:ok, []} = Plan.parse_threads(%{"threads" => []}, config)
+
+    snake_wrapper = %{
+      "current_thread_id" => "t-self",
+      "threads" => [
+        %{"thread_id" => "t-self", "status" => "running", "title" => "[Acme/PowerAgent#99] Self"},
+        %{"thread_id" => "t-other", "status" => "idle", "title" => "[Acme/PowerAgent#17] Real"}
+      ]
+    }
+
+    assert {:ok, [%{thread_id: "t-other", issue_ref: "Acme/PowerAgent#17"}]} =
+             Plan.parse_threads(snake_wrapper, config)
   end
 
   test "parse_threads rejects invalid JSON structures, conflicting dual keys, bad timestamps, and bad statuses" do
@@ -137,6 +148,11 @@ defmodule SymphonyT3.PlanTest do
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads(%{}, config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads(%{"threads" => "bad"}, config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads(%{"threads" => [], "currentThreadId" => 123}, config)
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads(%{"threads" => [], "currentThreadId" => "   "}, config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_threads(%{"threads" => [], "current_thread_id" => "a", "currentThreadId" => "b"}, config)
+
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads(["bad"], config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"status" => "idle"}], config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"thread_id" => "  ", "status" => "idle"}], config)
@@ -444,18 +460,18 @@ defmodule SymphonyT3.PlanTest do
 
     prompts = %{"Acme/PowerAgent#4" => "Rendered BRIEF for #4"}
 
-    default_cfg =
+    terminal_fallback_cfg =
       build_config(2, %{
         "states" => %{
           "dispatch" => ["Todo"],
-          "in_progress" => [],
+          "in_progress" => ["Working"],
           "resume" => ["Rework"],
           "hold" => [],
           "terminal" => ["Done"]
         }
       })
 
-    attached_default = Plan.attach_tool_calls(base_plan, prompts, default_cfg)
+    attached_default = Plan.attach_tool_calls(base_plan, prompts, terminal_fallback_cfg)
     [rel, rep, res, disp] = attached_default.actions
 
     assert rel.tool_calls == [
@@ -471,13 +487,37 @@ defmodule SymphonyT3.PlanTest do
 
     assert String.contains?(
              res_args["message"],
-             ~s(symphony-t3 issue status "Acme/PowerAgent#3" --from "Rework" --to "In Progress")
+             ~s(symphony-t3 issue status "Acme/PowerAgent#3" --from "Rework" --to "Working")
            )
 
     assert String.contains?(
              res_args["message"],
-             ~s(symphony-t3 issue status "Acme/PowerAgent#3" --from "In Progress" --to "In Review")
+             ~s(symphony-t3 issue status "Acme/PowerAgent#3" --from "Working" --to "Done")
            )
+
+    no_next_state_cfg =
+      build_config(2, %{
+        "states" => %{
+          "dispatch" => ["Todo"],
+          "in_progress" => ["Working"],
+          "resume" => ["Rework"],
+          "hold" => [],
+          "terminal" => []
+        }
+      })
+
+    attached_no_next =
+      Plan.attach_tool_calls(base_plan, prompts, no_next_state_cfg, workflow_path: "/opt/symphony/WORKFLOW.md")
+
+    [_, _, res_no_next, _] = attached_no_next.actions
+    [%{tool: "t3_thread_send", arguments: res_no_next_args}] = res_no_next.tool_calls
+
+    assert String.contains?(
+             res_no_next_args["message"],
+             ~s(symphony-t3 --workflow "/opt/symphony/WORKFLOW.md" issue status "Acme/PowerAgent#3" --from "Rework" --to "Working")
+           )
+
+    assert String.contains?(res_no_next_args["message"], "3. Once verification passes, report completion in T3.")
 
     assert disp.tool_calls == [
              %{
@@ -509,8 +549,15 @@ defmodule SymphonyT3.PlanTest do
         }
       })
 
-    attached_full = Plan.attach_tool_calls(base_plan, prompts, full_cfg)
-    [_, _, _, disp_full] = attached_full.actions
+    attached_full = Plan.attach_tool_calls(base_plan, prompts, full_cfg, workflow_path: "/abs/WORKFLOW.md")
+    [_, _, res_full, disp_full] = attached_full.actions
+    [%{tool: "t3_thread_send", arguments: full_res_args}] = res_full.tool_calls
+
+    assert String.contains?(
+             full_res_args["message"],
+             ~s(symphony-t3 --workflow "/abs/WORKFLOW.md" issue status "Acme/PowerAgent#3" --from "In Progress" --to "In Review")
+           )
+
     [%{tool: "t3_thread_launch", arguments: full_launch_args}, _] = disp_full.tool_calls
 
     assert full_launch_args["workspaceStrategy"] == %{

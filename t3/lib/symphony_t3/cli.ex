@@ -159,7 +159,7 @@ defmodule SymphonyT3.CLI do
 
   defp dispatch_command(workflow_path, command) do
     with {:ok, config} <- load_config(workflow_path) do
-      execute_command(command, config)
+      execute_command(command, config, Path.expand(workflow_path))
     end
   end
 
@@ -176,32 +176,32 @@ defmodule SymphonyT3.CLI do
     end
   end
 
-  defp execute_command(:doctor, config), do: GitHubProject.doctor(config)
+  defp execute_command(:doctor, config, _workflow_path), do: GitHubProject.doctor(config)
 
-  defp execute_command({:issues_list, list_opts}, config) do
+  defp execute_command({:issues_list, list_opts}, config, _workflow_path) do
     GitHubProject.list_issues(config, list_opts)
   end
 
-  defp execute_command({:issues_get, ref}, config), do: GitHubProject.get_issue(config, ref)
+  defp execute_command({:issues_get, ref}, config, _workflow_path), do: GitHubProject.get_issue(config, ref)
 
-  defp execute_command({:plan, threads_path}, config) do
+  defp execute_command({:plan, threads_path}, config, workflow_path) do
     with {:ok, raw_threads} <- read_threads_json(threads_path),
          {:ok, threads} <- Plan.parse_threads(raw_threads, config),
          {:ok, issues} <- GitHubProject.list_issues(config, open_only: false),
          plan = Plan.compute(issues, threads, config),
          {:ok, rendered_prompts} <- render_dispatch_prompts(plan.actions, issues) do
-      {:ok, Plan.attach_tool_calls(plan, rendered_prompts, config)}
+      {:ok, Plan.attach_tool_calls(plan, rendered_prompts, config, workflow_path: workflow_path)}
     end
   end
 
-  defp execute_command({:prompt, ref, prompt_opts}, config) do
+  defp execute_command({:prompt, ref, prompt_opts}, config, _workflow_path) do
     with {:ok, issue} <- GitHubProject.get_issue(config, ref),
          {:ok, prompt} <- render_issue_prompt(issue, prompt_opts) do
       {:ok, %{ref: issue.ref, attempt: Keyword.get(prompt_opts, :attempt), prompt: prompt}}
     end
   end
 
-  defp execute_command({:issue_status, ref, from, to}, config) do
+  defp execute_command({:issue_status, ref, from, to}, config, _workflow_path) do
     GitHubProject.set_status(config, ref, from, to)
   end
 
@@ -303,7 +303,8 @@ defmodule SymphonyT3.CLI do
         {:ok, decoded}
 
       {:error, _} ->
-        {:error, :invalid_threads, "Threads file #{path} does not contain valid JSON", %{path: path}}
+        source = if path == "-", do: "stdin (-)", else: "file #{path}"
+        {:error, :invalid_threads, "Threads #{source} does not contain valid JSON", %{path: path}}
     end
   end
 
