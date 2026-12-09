@@ -64,7 +64,7 @@ defmodule SymphonyT3.PlanTest do
              %{thread_id: "t-1", status: "running", issue_ref: "Acme/PowerAgent#10"},
              %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#20"},
              %{thread_id: "t-3", status: "error", issue_ref: "Acme/PowerAgent#21"},
-             %{thread_id: "t-4", status: "idle", issue_ref: "Acme/PowerAgent#22"},
+             %{thread_id: "t-4", status: "running", issue_ref: "Acme/PowerAgent#22"},
              %{thread_id: "t-5", status: "running", issue_ref: "Acme/PowerAgent#23"}
            ]
   end
@@ -99,7 +99,7 @@ defmodule SymphonyT3.PlanTest do
     config = build_config(3)
 
     issues = [
-      issue(30, "Todo", title: "Third"),
+      issue(30, "Todo", title: "Third", status_updated_at: "2026-12-09T08:00:00Z"),
       issue(10, "Todo", title: "First"),
       issue(20, "Todo", title: "Second"),
       issue(40, "Todo", title: "Fourth")
@@ -127,7 +127,7 @@ defmodule SymphonyT3.PlanTest do
                title: "[Acme/PowerAgent#30] Third",
                url: "https://github.com/Acme/PowerAgent/issues/30",
                status: "Todo",
-               client_request_id: "Acme/PowerAgent#30"
+               client_request_id: "Acme/PowerAgent#30:2026-12-09T08:00:00Z"
              }
            ]
 

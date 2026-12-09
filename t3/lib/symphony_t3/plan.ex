@@ -12,8 +12,8 @@ defmodule SymphonyT3.Plan do
     "preparing" => "running",
     "queued" => "running",
     "starting" => "running",
+    "waiting" => "running",
     "idle" => "idle",
-    "waiting" => "idle",
     "completed" => "idle",
     "interrupted" => "idle",
     "cancelled" => "idle",
@@ -358,7 +358,7 @@ defmodule SymphonyT3.Plan do
               title: "[#{issue.ref}] #{issue.title}",
               url: issue.url,
               status: issue.state,
-              client_request_id: dispatch_request_id(issue.ref, archived_counts)
+              client_request_id: dispatch_request_id(issue, archived_counts)
             }
 
             {[action | acc], slots - 1, skipped}
@@ -371,10 +371,16 @@ defmodule SymphonyT3.Plan do
     {Enum.reverse(reversed_actions), slots, skipped}
   end
 
-  defp dispatch_request_id(ref, archived_counts) do
-    case Map.get(archived_counts, ref, 0) do
-      0 -> ref
-      count -> "#{ref}:re:#{count}"
+  defp dispatch_request_id(issue, archived_counts) do
+    base =
+      case Map.get(issue, :status_updated_at) do
+        ts when is_binary(ts) and ts != "" -> "#{issue.ref}:#{ts}"
+        _ -> issue.ref
+      end
+
+    case Map.get(archived_counts, issue.ref, 0) do
+      0 -> base
+      count -> "#{base}:re:#{count}"
     end
   end
 

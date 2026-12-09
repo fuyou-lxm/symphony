@@ -10,6 +10,7 @@ You are the execution driver for `symphony-t3`. All scheduling policy lives in `
 ## Reconciliation Tick
 
 1. **Observe T3 threads**
+   - Run this Orchestrator thread inside the target repository's T3 project, or pass that target project's `projectId` explicitly to `t3_thread_list`, `t3_thread_launch`, and `link_issue`.
    - Load `t3_thread_list`, `list_thread_issues`, `t3_thread_launch`, `t3_thread_send`, `t3_thread_organize`, and `link_issue` via `tool_search` if deferred.
    - Paginate `t3_thread_list` through every `cursor` with `includeSubagents: false`, excluding this Orchestrator thread's own `threadId`.
    - Call `list_thread_issues` for observed threads to collect linked issue URLs or references.
@@ -24,7 +25,7 @@ You are the execution driver for `symphony-t3`. All scheduling policy lives in `
        }
      ]
      ```
-   - `symphony-t3 plan` normalizes T3 statuses automatically (`preparing`, `queued`, `starting`, `running` become `running`; `idle`, `waiting`, `completed`, `interrupted`, `cancelled`, `rolled_back` become `idle`; `failed`, `error` become `error`; `archived` remains `archived`).
+   - `symphony-t3 plan` normalizes T3 statuses automatically (`preparing`, `queued`, `starting`, `running`, `waiting` become `running`; `idle`, `completed`, `interrupted`, `cancelled`, `rolled_back` become `idle`; `failed`, `error` become `error`; `archived` remains `archived`).
    - Omit `issue_ref` or set it to `null` when no issue is linked; `symphony-t3 plan` falls back to the `[owner/repo#N]` title prefix and ignores threads belonging to other repositories.
 
 2. **Compute the deterministic plan**

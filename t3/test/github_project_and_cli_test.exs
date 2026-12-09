@@ -699,7 +699,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
                title: "[Acme/PowerAgent#10] Implement V3",
                url: "https://github.com/Acme/PowerAgent/issues/10",
                status: "Todo",
-               client_request_id: "Acme/PowerAgent#10"
+               client_request_id: "Acme/PowerAgent#10:2026-12-09T03:00:00Z"
              }
            ]
 

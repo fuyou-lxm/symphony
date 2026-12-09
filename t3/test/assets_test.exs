@@ -10,6 +10,8 @@ defmodule SymphonyT3.AssetsTest do
     assert skill_meta["name"] == "symphony-orchestrator"
     assert is_binary(skill_meta["description"]) and skill_meta["description"] != ""
     assert String.contains?(skill_body, "includeSubagents: false")
+    assert String.contains?(skill_body, "`projectId`")
+    assert String.contains?(skill_body, "`running`, `waiting` become `running`")
     assert String.contains?(skill_body, "`message`")
     assert String.contains?(skill_body, ~s({"type": "worktree"))
     assert String.contains?(skill_body, "`threadId`")

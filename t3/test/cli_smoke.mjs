@@ -245,6 +245,7 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
     ['release:Acme/PowerAgent#3', 'resume:Acme/PowerAgent#2', 'dispatch:Acme/PowerAgent#1']
   );
   assert.equal(plan1.body.data.actions[1].client_request_id, 'resume:Acme/PowerAgent#2:2026-12-09T05:00:00Z');
+  assert.equal(plan1.body.data.actions[2].client_request_id, 'Acme/PowerAgent#1:2026-12-09T04:00:00Z');
 
   const prompt1 = await runCli(['--workflow', workflowPath, 'prompt', 'Acme/PowerAgent#1']);
   assert.equal(prompt1.code, 0);
@@ -288,8 +289,8 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
   await writeFile(
     threadsPath,
     JSON.stringify([
-      { thread_id: 'thread-1', status: 'queued', title: '[Acme/PowerAgent#1] Ship planner' },
-      { thread_id: 'thread-2', status: 'running', issue_ref: 'Acme/PowerAgent#2' },
+      { thread_id: 'thread-1', status: 'waiting', title: '[Acme/PowerAgent#1] Ship planner' },
+      { thread_id: 'thread-2', status: 'queued', issue_ref: 'Acme/PowerAgent#2' },
       { thread_id: 'thread-3', status: 'archived', issue_ref: 'Acme/PowerAgent#3' },
     ])
   );
