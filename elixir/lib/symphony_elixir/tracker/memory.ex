@@ -5,12 +5,8 @@ defmodule SymphonyElixir.Tracker.Memory do
 
   @behaviour SymphonyElixir.Tracker
 
-  alias SymphonyElixir.Linear.Issue
-
-  @spec fetch_candidate_issues() :: {:ok, [Issue.t()]} | {:error, term()}
-  def fetch_candidate_issues do
-    issue_entries()
-  end
+  alias SymphonyElixir.Config
+  alias SymphonyElixir.Tracker.Issue
 
   @spec fetch_issues_by_states([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_issues_by_states(state_names) do
@@ -23,19 +19,21 @@ defmodule SymphonyElixir.Tracker.Memory do
       {:ok,
        Enum.filter(issues, fn %Issue{state: state} ->
          MapSet.member?(normalized_states, normalize_state(state))
-       end)}
+       end)
+       |> Enum.map(&apply_blocker_routing/1)}
     end
   end
 
-  @spec fetch_issue_states_by_ids([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
-  def fetch_issue_states_by_ids(issue_ids) do
+  @spec fetch_issues_by_ids([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
+  def fetch_issues_by_ids(issue_ids) do
     wanted_ids = MapSet.new(issue_ids)
 
     with {:ok, issues} <- issue_entries() do
       {:ok,
        Enum.filter(issues, fn %Issue{id: id} ->
          MapSet.member?(wanted_ids, id)
-       end)}
+       end)
+       |> Enum.map(&apply_blocker_routing/1)}
     end
   end
 
@@ -62,9 +60,33 @@ defmodule SymphonyElixir.Tracker.Memory do
     :ok
   end
 
+  @spec secret_environment_names(map()) :: [String.t()]
+  def secret_environment_names(_tracker_settings), do: []
+
   defp configured_issues do
     Application.get_env(:symphony_elixir, :memory_tracker_issues, [])
   end
+
+  defp apply_blocker_routing(%Issue{dispatchable: true, state: state, blocked_by: [_ | _] = blockers} = issue) do
+    if normalize_state(state) == "todo" do
+      terminal_states = MapSet.new(Config.settings!().tracker.terminal_states, &normalize_state/1)
+
+      dispatchable =
+        Enum.all?(blockers, fn
+          %{state: blocker_state} when is_binary(blocker_state) ->
+            MapSet.member?(terminal_states, normalize_state(blocker_state))
+
+          _ ->
+            false
+        end)
+
+      %{issue | dispatchable: dispatchable}
+    else
+      issue
+    end
+  end
+
+  defp apply_blocker_routing(issue), do: issue
 
   defp issue_entries do
     case configured_issues_file() do
@@ -131,7 +153,7 @@ defmodule SymphonyElixir.Tracker.Memory do
       assignee_id: string_value(entry, "assignee_id"),
       blocked_by: string_list_value(entry, "blocked_by"),
       labels: string_list_value(entry, "labels"),
-      assigned_to_worker: boolean_value(entry, "assigned_to_worker", true),
+      dispatchable: boolean_value(entry, "dispatchable", boolean_value(entry, "assigned_to_worker", true)),
       created_at: datetime_value(entry, "created_at"),
       updated_at: datetime_value(entry, "updated_at")
     }

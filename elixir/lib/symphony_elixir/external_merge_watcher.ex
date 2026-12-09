@@ -12,8 +12,8 @@ defmodule SymphonyElixir.ExternalMergeWatcher do
 
   alias SymphonyElixir.Codeup.Client, as: CodeupClient
   alias SymphonyElixir.Config
-  alias SymphonyElixir.Linear.Issue
   alias SymphonyElixir.Tracker
+  alias SymphonyElixir.Tracker.Issue
 
   @merged_statuses MapSet.new(["merged"])
   @terminal_failure_statuses MapSet.new(["closed", "close", "canceled", "cancelled", "merge_failed", "failed", "rejected"])

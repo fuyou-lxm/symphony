@@ -3,7 +3,7 @@ defmodule SymphonyElixirWeb.Presenter do
   Shared projections for the observability API and dashboard.
   """
 
-  alias SymphonyElixir.{Config, Orchestrator, ProcessMemory, StatusDashboard}
+  alias SymphonyElixir.{Config, Orchestrator, ProcessMemory, StatusDashboard, Workspace}
   alias SymphonyElixirWeb.{ObservabilitySampler, ObservabilityStateCache}
 
   @spec state_payload(GenServer.name(), timeout()) :: map()
@@ -254,6 +254,7 @@ defmodule SymphonyElixirWeb.Presenter do
     payload = %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
+      issue_url: Map.get(entry, :issue_url),
       state: entry.state,
       worker_host: Map.get(entry, :worker_host),
       workspace_path: Map.get(entry, :workspace_path),
@@ -277,6 +278,7 @@ defmodule SymphonyElixirWeb.Presenter do
     %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
+      issue_url: Map.get(entry, :issue_url),
       attempt: entry.attempt,
       due_at: due_at_iso8601(entry.due_in_ms),
       error: entry.error,
@@ -289,6 +291,7 @@ defmodule SymphonyElixirWeb.Presenter do
     %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
+      issue_url: Map.get(entry, :issue_url),
       state: entry.state,
       error: entry.error,
       worker_host: Map.get(entry, :worker_host),
@@ -496,7 +499,7 @@ defmodule SymphonyElixirWeb.Presenter do
 
   defp workspace_path(issue_identifier, entries) do
     entry_value(entries, :workspace_path, [:running, :retry, :blocked]) ||
-      Path.join(Config.settings!().workspace.root, issue_identifier)
+      Path.join(Config.local_workspace_root(), Workspace.workspace_key(issue_identifier))
   end
 
   defp workspace_host(entries) do

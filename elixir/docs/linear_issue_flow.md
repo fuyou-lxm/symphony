@@ -28,7 +28,7 @@ sequenceDiagram
     participant C as Codex.AppServer
     participant L as Linear Dynamic Tool
 
-    O->>T: fetch_candidate_issues()
+    O->>T: fetch_issues_by_states(active_states)
     T-->>O: active issues
     O->>O: 排序 + 过滤 + 限流 + revalidate
     O->>R: 启动 issue 执行 task
@@ -41,7 +41,7 @@ sequenceDiagram
         C->>L: optional tool call: linear_graphql
         L-->>C: tool result
         C-->>R: turn completed / failed / approval / input-required
-        R->>T: fetch_issue_states_by_ids([issue_id])
+        R->>T: fetch_issues_by_ids([issue_id])
         T-->>R: refreshed issue state
     end
     R->>W: run_after_run_hook()
@@ -86,12 +86,12 @@ sequenceDiagram
 
 `maybe_dispatch/1` 里会调用：
 
-- `Tracker.fetch_candidate_issues/0`
+- `Tracker.fetch_issues_by_states/1`
 
 而 `Tracker` 只是抽象边界，默认实际走：
 
-- `SymphonyElixir.Linear.Adapter.fetch_candidate_issues/0`
-- 最终进入 `SymphonyElixir.Linear.Client.fetch_candidate_issues/0`
+- `SymphonyElixir.Linear.Adapter.fetch_issues_by_states/1`
+- 最终进入 `SymphonyElixir.Linear.Client.fetch_issues_by_states/1`
 
 关键位置：
 
@@ -101,7 +101,7 @@ sequenceDiagram
 
 ### 2.3 Linear 查询实际会带哪些过滤条件
 
-`Linear.Client.fetch_candidate_issues/0` 会读取 `Config.settings!().tracker`，使用这些条件：
+`Linear.Client.fetch_issues_by_states/1` 会读取 `Config.settings!().tracker`，使用这些条件：
 
 - `project_slug`
 - `active_states`
@@ -117,7 +117,7 @@ GraphQL 查询里固定按：
 - `lib/symphony_elixir/linear/client.ex:11`
 - `lib/symphony_elixir/linear/client.ex:238`
 
-如果配置了 `tracker.assignee`，还会再做一层 worker 归属过滤：
+如果配置了 `tracker.assignee`，Linear 适配器会检查 worker 归属：
 
 - `routing_assignee_filter/0`
 - `build_assignee_filter/1`
@@ -133,9 +133,9 @@ GraphQL 查询里固定按：
 
 ### 关键细节 1：worker 路由不是在 Orchestrator 才决定，而是在 issue 归一化时就被打上标记
 
-每个 Linear issue 会被转换成 `SymphonyElixir.Linear.Issue` 结构体：
+每个 Linear issue 会被转换成 `SymphonyElixir.Tracker.Issue` 结构体：
 
-- `assigned_to_worker`
+- `dispatchable`
 - `blocked_by`
 - `labels`
 - `created_at`
@@ -143,7 +143,7 @@ GraphQL 查询里固定按：
 
 见：
 
-- `lib/symphony_elixir/linear/issue.ex:5`
+- `lib/symphony_elixir/tracker/issue.ex`
 - `lib/symphony_elixir/linear/client.ex:448`
 
 也就是说，调度器后续不是再重新理解 Linear 原始字段，而是消费一个已经“调度友好化”的 issue 结构。
@@ -160,8 +160,8 @@ GraphQL 查询里固定按：
 
 它要求同时满足：
 
-1. `candidate_issue?/3` 为 true
-2. 不是被未完成 blocker 阻塞的 Todo issue
+1. `base_candidate_issue?/3` 为 true
+2. 当前状态允许自动启动 agent
 3. 不在 `claimed`
 4. 不在 `running`
 5. 不在 `blocked`
@@ -169,15 +169,15 @@ GraphQL 查询里固定按：
 7. 当前 issue 的 state 分组还有空槽
 8. worker 容量还有空槽
 
-### 3.2 `candidate_issue?/3` 的条件
+### 3.2 `base_candidate_issue?/3` 的条件
 
-`candidate_issue?/3` 要求 issue 具备：
+`base_candidate_issue?/3` 要求 issue 具备：
 
 - `id`
 - `identifier`
 - `title`
 - `state`
-- `assigned_to_worker == true`
+- 适配器返回 `dispatchable: true`，并且 issue 包含 `tracker.required_labels` 中的全部标签
 - state 在 active state 集合中
 - state 不在 terminal state 集合中
 
@@ -188,23 +188,9 @@ GraphQL 查询里固定按：
 
 ### 3.3 blocker 对 Todo issue 的特殊处理
 
-`todo_issue_blocked_by_non_terminal?/2` 是一个很容易忽略的调度门槛：
+Linear 归一化 issue 时检查 blocker。处于 `Todo` 的 issue 如果存在未进入终态的 blocker，会被标记为 `dispatchable: false`。已经进入 `In Progress` 的 issue 可以继续执行。
 
-- 只有 issue 处于 `Todo`
-- 并且其 `blocked_by` 中存在任何 **非 terminal** blocker
-
-才会阻止调度。
-
-见：
-
-- `lib/symphony_elixir/orchestrator.ex:848`
-
-### 关键细节 2：只有 `Todo` issue 会因为 blocker 被拦住
-
-当前实现并不是“任何 active issue 只要有 blocker 就不跑”，而是 **Todo + blocker 未终结** 才不允许进入执行。也就是说：
-
-- `In Progress` issue 即使还有 blocker 信息，也不一定被这里拦下
-- 这是一个明显偏业务策略的选择，不是通用依赖图执行器
+见 `lib/symphony_elixir/linear/client.ex` 中的 `blocked_before_dispatch?/2`。
 
 ### 3.4 排序规则
 
@@ -239,7 +225,7 @@ GraphQL 查询里固定按：
 
 它会再次调用：
 
-- `Tracker.fetch_issue_states_by_ids([issue_id])`
+- `Tracker.fetch_issues_by_ids([issue_id])`
 
 然后根据最新 issue 状态决定：
 
@@ -250,7 +236,7 @@ GraphQL 查询里固定按：
 
 ### 关键细节 4：系统显式防止“陈旧快照调度”
 
-`fetch_candidate_issues/0` 拉到的是一批候选 issue，但在高并发或外部状态变化场景下，它们可能已经过时。`revalidate_issue_for_dispatch/3` 就是为了在真正 spawn agent 前，再用单 issue 查询确认一遍。
+`fetch_issues_by_states/1` 拉到的是一批候选 issue，但在高并发或外部状态变化场景下，它们可能已经过时。`revalidate_issue_for_dispatch/3` 就是为了在真正 spawn agent 前，再用单 issue 查询确认一遍。
 
 这一步避免了两个问题：
 
@@ -697,9 +683,9 @@ thread 启动时，Symphony 会发送：
 
 它再次请求：
 
-- `Tracker.fetch_issue_states_by_ids([issue_id])`
+- `Tracker.fetch_issues_by_ids([issue_id])`
 
-如果 issue 仍处于 active state：
+如果 issue 仍处于 active state、符合路由条件，且当前状态允许自动续跑：
 
 - 且 `turn_number < max_turns` → 同一 session 继续下一轮 turn
 - 否则结束，把控制权还给 orchestrator
@@ -844,8 +830,8 @@ orchestrator 会处理：
 
 `handle_retry_issue/4`：
 
-1. `Tracker.fetch_candidate_issues()`
-2. 在候选列表中按 id 找回该 issue
+1. `Tracker.fetch_issues_by_ids([issue_id])`
+2. 根据最新记录判断是否保留 claim
 3. 若 issue 已 terminal → 清理 workspace，release claim
 4. 若 issue 仍可跑 → `handle_active_retry/4`
 5. 若 issue 离开 active states → release claim

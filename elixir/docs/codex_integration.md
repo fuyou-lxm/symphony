@@ -148,7 +148,7 @@ Codex 并不是直接吃 `WORKFLOW.md` 文件，而是先由 `PromptBuilder` 把
 文件：`lib/symphony_elixir/prompt_builder.ex:9`
 
 ```elixir
-@spec build_prompt(SymphonyElixir.Linear.Issue.t(), keyword()) :: String.t()
+@spec build_prompt(SymphonyElixir.Tracker.Issue.t(), keyword()) :: String.t()
 def build_prompt(issue, opts \ []) do
   template =
     Workflow.current()

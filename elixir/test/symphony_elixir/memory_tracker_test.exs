@@ -3,7 +3,7 @@ defmodule SymphonyElixir.MemoryTrackerTest do
 
   alias SymphonyElixir.Tracker.Memory
 
-  test "fetch_candidate_issues reads issue fixtures from a JSON file for standalone smoke runs" do
+  test "fetch_issues_by_states reads issue fixtures from a JSON file for standalone smoke runs" do
     fixture_path =
       Path.join(
         System.tmp_dir!(),
@@ -20,7 +20,7 @@ defmodule SymphonyElixir.MemoryTrackerTest do
     File.write!(fixture_path, Jason.encode!([%{"id" => "issue-1", "identifier" => "MT-1", "title" => "Smoke", "state" => "Todo", "labels" => ["smoke"]}]))
     Application.put_env(:symphony_elixir, :memory_tracker_issues_file, fixture_path)
 
-    assert {:ok, [issue]} = Memory.fetch_candidate_issues()
+    assert {:ok, [issue]} = Memory.fetch_issues_by_states(["Todo"])
     assert issue.id == "issue-1"
     assert issue.identifier == "MT-1"
     assert issue.title == "Smoke"
@@ -28,7 +28,7 @@ defmodule SymphonyElixir.MemoryTrackerTest do
     assert issue.labels == ["smoke"]
   end
 
-  test "fetch_candidate_issues preserves false assigned_to_worker values from issue fixtures" do
+  test "fetch_issues_by_states preserves false assigned_to_worker values from issue fixtures" do
     fixture_path =
       Path.join(
         System.tmp_dir!(),
@@ -51,11 +51,29 @@ defmodule SymphonyElixir.MemoryTrackerTest do
 
     Application.put_env(:symphony_elixir, :memory_tracker_issues_file, fixture_path)
 
-    assert {:ok, [issue]} = Memory.fetch_candidate_issues()
-    assert issue.assigned_to_worker == false
+    assert {:ok, [issue]} = Memory.fetch_issues_by_states(["Todo"])
+    assert issue.dispatchable == false
   end
 
-  test "fetch_candidate_issues returns an error for malformed issue fixture files" do
+  test "memory tracker preserves Todo blocker routing when reading an issue by state or ID" do
+    issue = %Issue{
+      id: "blocked",
+      state: "Todo",
+      dispatchable: true,
+      blocked_by: [%{state: "In Progress"}]
+    }
+
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [issue])
+
+    assert {:ok, [%Issue{dispatchable: false}]} = Memory.fetch_issues_by_states(["Todo"])
+    assert {:ok, [%Issue{dispatchable: false}]} = Memory.fetch_issues_by_ids([issue.id])
+
+    Application.put_env(:symphony_elixir, :memory_tracker_issues, [%{issue | blocked_by: [%{state: "Closed"}]}])
+
+    assert {:ok, [%Issue{dispatchable: true}]} = Memory.fetch_issues_by_ids([issue.id])
+  end
+
+  test "fetch_issues_by_states returns an error for malformed issue fixture files" do
     fixture_path =
       Path.join(
         System.tmp_dir!(),
@@ -73,10 +91,10 @@ defmodule SymphonyElixir.MemoryTrackerTest do
     Application.put_env(:symphony_elixir, :memory_tracker_issues_file, fixture_path)
 
     assert {:error, {:invalid_memory_tracker_issues_file, ^fixture_path, :expected_json_array}} =
-             Memory.fetch_candidate_issues()
+             Memory.fetch_issues_by_states(["Todo"])
   end
 
-  test "fetch_candidate_issues reads issue fixtures from the standalone smoke env var" do
+  test "fetch_issues_by_states reads issue fixtures from the standalone smoke env var" do
     fixture_path =
       Path.join(
         System.tmp_dir!(),
@@ -96,7 +114,7 @@ defmodule SymphonyElixir.MemoryTrackerTest do
     File.write!(fixture_path, Jason.encode!([%{"id" => "issue-env-1", "identifier" => "MT-ENV-1", "title" => "Env smoke", "state" => "Todo"}]))
     System.put_env("SYMPHONY_MEMORY_TRACKER_ISSUES_FILE", fixture_path)
 
-    assert {:ok, [issue]} = Memory.fetch_candidate_issues()
+    assert {:ok, [issue]} = Memory.fetch_issues_by_states(["Todo"])
     assert issue.id == "issue-env-1"
     assert issue.identifier == "MT-ENV-1"
     assert issue.title == "Env smoke"

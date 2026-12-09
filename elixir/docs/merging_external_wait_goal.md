@@ -44,7 +44,7 @@
 
 ### 冷启动恢复
 
-冷启动或重启后，`Tracker.fetch_candidate_issues/0` 会按 workflow 的
+冷启动或重启后，`Tracker.fetch_issues_by_states/1` 会按 workflow 的
 `tracker.active_states` 拉取 Linear issue。当前 workflow 已把 `Merging` 配为
 active state，并把 `Merging` 配为 `agent.no_auto_codex_states`。
 

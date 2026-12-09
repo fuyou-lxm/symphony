@@ -407,7 +407,7 @@ sequenceDiagram
     participant Codex as Codex.AppServer
     participant Tool as DynamicTool
 
-    Orch->>Tracker: fetch_candidate_issues()
+    Orch->>Tracker: fetch_issues_by_states(active_states)
     Tracker-->>Orch: candidate issues
     Orch->>Orch: choose_issues / available_slots
     Orch->>Runner: 启动 issue 执行任务
@@ -423,7 +423,7 @@ sequenceDiagram
         Tool-->>Codex: tool result
         Codex-->>Runner: turn completed / error / updates
         Runner-->>Orch: codex_worker_update / runtime_info
-        Runner->>Tracker: fetch_issue_states_by_ids([issue_id])
+        Runner->>Tracker: fetch_issues_by_ids([issue_id])
         Tracker-->>Runner: refreshed issue state
     end
 
@@ -557,7 +557,7 @@ sequenceDiagram
 
 ### 场景 B：处理一个 Linear issue
 
-1. `Tracker.fetch_candidate_issues/0` 返回候选 issue
+1. `Tracker.fetch_issues_by_states/1` 返回候选 issue
 2. `Orchestrator` 根据并发限制选择 issue
 3. `AgentRunner` 为该 issue 创建工作区
 4. 执行 `after_create` / `before_run` hook
