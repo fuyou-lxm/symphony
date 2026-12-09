@@ -6,6 +6,7 @@ defmodule SymphonyT3.IssueRef do
   alias SymphonyT3.Config
 
   @ref_regex ~r/\A([^\/\s#]+)\/([^\/\s#]+)#([1-9][0-9]*)\z/
+  @url_ref_regex ~r/\Ahttps?:\/\/[^\/\s]+\/([^\/\s#]+)\/([^\/\s#]+)\/issues\/([1-9][0-9]*)(?:[?#].*)?\z/i
   @title_ref_regex ~r/\A\s*\[([^\/\s#\[\]]+\/[^\/\s#\[\]]+#[1-9][0-9]*)\]/
 
   @type parsed :: %{
@@ -19,14 +20,18 @@ defmodule SymphonyT3.IssueRef do
   def parse(raw_ref, %Config{} = config) when is_binary(raw_ref) do
     case Regex.run(@ref_regex, raw_ref) do
       [_, owner, repo, number_str] ->
-        if same_repo?(owner, repo, config) do
-          number = String.to_integer(number_str)
+        match_repo_ref(owner, repo, number_str, config)
 
-          {:ok,
-           %{owner: config.owner, repo: config.repo, number: number, ref: "#{config.owner}/#{config.repo}##{number}"}}
-        else
-          {:error, :not_found}
-        end
+      nil ->
+        {:error, :usage}
+    end
+  end
+
+  @spec parse_url(String.t(), Config.t()) :: {:ok, parsed()} | {:error, :usage | :not_found}
+  def parse_url(raw_url, %Config{} = config) when is_binary(raw_url) do
+    case Regex.run(@url_ref_regex, raw_url) do
+      [_, owner, repo, number_str] ->
+        match_repo_ref(owner, repo, number_str, config)
 
       nil ->
         {:error, :usage}
@@ -42,6 +47,16 @@ defmodule SymphonyT3.IssueRef do
   end
 
   def extract_from_title(nil), do: :error
+
+  defp match_repo_ref(owner, repo, number_str, config) do
+    if same_repo?(owner, repo, config) do
+      number = String.to_integer(number_str)
+
+      {:ok, %{owner: config.owner, repo: config.repo, number: number, ref: "#{config.owner}/#{config.repo}##{number}"}}
+    else
+      {:error, :not_found}
+    end
+  end
 
   defp same_repo?(owner, repo, %Config{owner: expected_owner, repo: expected_repo}) do
     String.downcase(owner) == String.downcase(expected_owner) and

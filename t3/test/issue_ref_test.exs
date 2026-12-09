@@ -33,6 +33,15 @@ defmodule SymphonyT3.IssueRefTest do
     end
   end
 
+  test "parses GitHub issue URLs case-insensitively and rejects non-matching or malformed URLs", %{config: config} do
+    assert {:ok, %{owner: "Acme", repo: "PowerAgent", number: 42, ref: "Acme/PowerAgent#42"}} =
+             IssueRef.parse_url("https://github.com/acme/poweragent/issues/42#issuecomment-1", config)
+
+    assert {:error, :not_found} = IssueRef.parse_url("https://github.com/other/repo/issues/42", config)
+    assert {:error, :usage} = IssueRef.parse_url("https://github.com/Acme/PowerAgent/pull/42", config)
+    assert {:error, :usage} = IssueRef.parse_url("not-a-url", config)
+  end
+
   test "extracts leading bracketed issue reference from T3 thread titles" do
     assert {:ok, "Acme/PowerAgent#42"} = IssueRef.extract_from_title("[Acme/PowerAgent#42] Fix race")
     assert {:ok, "Acme/PowerAgent#7"} = IssueRef.extract_from_title("  [Acme/PowerAgent#7]")

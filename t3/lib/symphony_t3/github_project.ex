@@ -54,6 +54,12 @@ defmodule SymphonyT3.GitHubProject do
               ... on ProjectV2ItemFieldSingleSelectValue {
                 name
                 optionId
+                updatedAt
+                field {
+                  ... on ProjectV2SingleSelectField {
+                    id
+                  }
+                }
               }
             }
             content {
@@ -126,6 +132,12 @@ defmodule SymphonyT3.GitHubProject do
               ... on ProjectV2ItemFieldSingleSelectValue {
                 name
                 optionId
+                updatedAt
+                field {
+                  ... on ProjectV2SingleSelectField {
+                    id
+                  }
+                }
               }
             }
           }
@@ -178,8 +190,9 @@ defmodule SymphonyT3.GitHubProject do
     statuses = Keyword.get(opts, :statuses)
 
     with {:ok, token} <- fetch_token(config),
-         {:ok, items} <- fetch_project_items(config, token, nil, []),
-         {:ok, issues} <- normalize_project_items(items, config) do
+         {:ok, field} <- resolve_status_field(config, token),
+         {:ok, items} <- fetch_project_items(config, token, field["name"], nil, []),
+         {:ok, issues} <- normalize_project_items(items, config, field) do
       {:ok, filter_and_sort_issues(issues, open_only, statuses)}
     end
   end
@@ -187,8 +200,9 @@ defmodule SymphonyT3.GitHubProject do
   @spec get_issue(Config.t(), String.t()) :: {:ok, map()} | error_tuple()
   def get_issue(%Config{} = config, raw_ref) when is_binary(raw_ref) do
     with {:ok, parsed} <- parse_issue_ref(raw_ref, config),
-         {:ok, token} <- fetch_token(config) do
-      fetch_single_project_issue(config, token, parsed)
+         {:ok, token} <- fetch_token(config),
+         {:ok, field} <- resolve_status_field(config, token) do
+      fetch_single_project_issue(config, token, parsed, field)
     end
   end
 
@@ -198,16 +212,23 @@ defmodule SymphonyT3.GitHubProject do
     with {:ok, canonical_from, canonical_to} <- validate_transition_states(config, from, to),
          {:ok, parsed} <- parse_issue_ref(raw_ref, config),
          {:ok, token} <- fetch_token(config),
-         {:ok, issue} <- fetch_single_project_issue(config, token, parsed),
+         {:ok, field} <- resolve_status_field(config, token),
+         {:ok, issue} <- fetch_single_project_issue(config, token, parsed, field),
          :ok <- ensure_issue_open(issue) do
-      apply_or_skip_transition(config, token, parsed, issue, canonical_from, canonical_to)
+      apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to)
     end
   end
 
-  defp fetch_single_project_issue(config, token, parsed) do
-    with {:ok, {issue_node, project_items}} <- fetch_issue_with_items(config, token, parsed, nil, []),
+  defp resolve_status_field(config, token) do
+    with {:ok, project} <- fetch_project_fields(config, token, nil, []) do
+      select_status_field(project.fields, config)
+    end
+  end
+
+  defp fetch_single_project_issue(config, token, parsed, field) do
+    with {:ok, {issue_node, project_items}} <- fetch_issue_with_items(config, token, parsed, field["name"], nil, []),
          :ok <- check_labels_complete(issue_node) do
-      match_single_project_item(config, issue_node, project_items)
+      match_single_project_item(config, issue_node, project_items, field)
     end
   end
 
@@ -334,22 +355,22 @@ defmodule SymphonyT3.GitHubProject do
     |> Enum.flat_map(&Map.fetch!(states, &1))
   end
 
-  defp fetch_project_items(config, token, cursor, acc) do
-    vars = %{projectId: config.project_id, statusFieldName: config.status_field, after: cursor}
+  defp fetch_project_items(config, token, status_field_name, cursor, acc) do
+    vars = %{projectId: config.project_id, statusFieldName: status_field_name, after: cursor}
 
     with {:ok, data} <- run_graphql(config, token, @project_items_query, vars) do
-      extract_project_items_page(config, token, data, acc)
+      extract_project_items_page(config, token, status_field_name, data, acc)
     end
   end
 
-  defp extract_project_items_page(config, token, data, acc) do
+  defp extract_project_items_page(config, token, status_field_name, data, acc) do
     case Map.get(data, "node") do
       %{"__typename" => "ProjectV2", "items" => %{"nodes" => nodes, "pageInfo" => page}} ->
         next_acc = acc ++ Enum.filter(List.wrap(nodes), &is_map/1)
 
         case next_cursor(page) do
           :done -> {:ok, next_acc}
-          {:next, next} -> fetch_project_items(config, token, next, next_acc)
+          {:next, next} -> fetch_project_items(config, token, status_field_name, next, next_acc)
           :invalid_cursor -> pagination_cursor_error()
         end
 
@@ -358,23 +379,37 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
-  defp normalize_project_items(items, config) do
+  defp normalize_project_items(items, config, field) do
     items
-    |> Enum.reduce_while({:ok, []}, fn item, {:ok, acc} ->
-      case maybe_normalize_item(item, config) do
-        {:ok, nil} -> {:cont, {:ok, acc}}
-        {:ok, issue} -> {:cont, {:ok, [issue | acc]}}
+    |> Enum.reduce_while({:ok, {[], MapSet.new()}}, fn item, {:ok, {acc, seen_refs}} ->
+      case maybe_normalize_item(item, config, field) do
+        {:ok, nil} -> {:cont, {:ok, {acc, seen_refs}}}
+        {:ok, issue} -> append_unique_issue(issue, acc, seen_refs, config)
         {:error, _, _, _} = err -> {:halt, err}
       end
     end)
+    |> finalize_normalized_issues()
   end
 
-  defp maybe_normalize_item(item, config) do
+  defp append_unique_issue(issue, acc, seen_refs, config) do
+    if MapSet.member?(seen_refs, issue.ref) do
+      {:halt,
+       {:error, :ambiguous_binding, "Issue #{issue.ref} matched multiple items in GitHub Project #{config.project_id}",
+        %{ref: issue.ref, project_id: config.project_id}}}
+    else
+      {:cont, {:ok, {[issue | acc], MapSet.put(seen_refs, issue.ref)}}}
+    end
+  end
+
+  defp finalize_normalized_issues({:ok, {issues, _seen_refs}}), do: {:ok, issues}
+  defp finalize_normalized_issues(error), do: error
+
+  defp maybe_normalize_item(item, config, field) do
     content = Map.get(item, "content")
 
     if repo_issue?(content, config) do
       with :ok <- check_labels_complete(content) do
-        {:ok, build_normalized_issue(config, content, item)}
+        {:ok, build_normalized_issue(config, content, item, field)}
       end
     else
       {:ok, nil}
@@ -396,10 +431,10 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
-  defp build_normalized_issue(config, issue_node, project_item) do
+  defp build_normalized_issue(config, issue_node, project_item, field) do
     number = issue_node["number"]
     ref = "#{config.owner}/#{config.repo}##{number}"
-    status_name = extract_status_name(project_item)
+    {status_name, status_updated_at} = extract_status(project_item, field)
 
     labels =
       issue_node
@@ -417,6 +452,7 @@ defmodule SymphonyT3.GitHubProject do
       description: issue_node["body"],
       url: issue_node["url"],
       state: status_name,
+      status_updated_at: status_updated_at,
       issue_state: issue_node["state"],
       state_reason: issue_node["stateReason"],
       labels: labels,
@@ -426,10 +462,15 @@ defmodule SymphonyT3.GitHubProject do
     }
   end
 
-  defp extract_status_name(project_item) do
+  defp extract_status(project_item, resolved_field) do
+    expected_id = resolved_field["id"]
+
     case Map.get(project_item, "fieldValueByName") do
-      %{"name" => name} when is_binary(name) -> name
-      _ -> nil
+      %{"name" => name, "field" => %{"id" => ^expected_id}} = value when is_binary(name) ->
+        {name, Map.get(value, "updatedAt")}
+
+      _ ->
+        {nil, nil}
     end
   end
 
@@ -450,28 +491,28 @@ defmodule SymphonyT3.GitHubProject do
     end)
   end
 
-  defp fetch_issue_with_items(config, token, parsed, cursor, acc) do
+  defp fetch_issue_with_items(config, token, parsed, status_field_name, cursor, acc) do
     vars = %{
       owner: config.owner,
       name: config.repo,
       number: parsed.number,
-      statusFieldName: config.status_field,
+      statusFieldName: status_field_name,
       after: cursor
     }
 
     with {:ok, data} <- run_graphql(config, token, @get_issue_query, vars) do
-      extract_issue_items_page(config, token, parsed, data, acc)
+      extract_issue_items_page(config, token, parsed, status_field_name, data, acc)
     end
   end
 
-  defp extract_issue_items_page(config, token, parsed, data, acc) do
+  defp extract_issue_items_page(config, token, parsed, status_field_name, data, acc) do
     case get_in(data, ["repository", "issue"]) do
       %{"projectItems" => %{"nodes" => nodes, "pageInfo" => page}} = issue_node ->
         next_acc = acc ++ Enum.filter(List.wrap(nodes), &is_map/1)
 
         case next_cursor(page) do
           :done -> {:ok, {issue_node, next_acc}}
-          {:next, next} -> fetch_issue_with_items(config, token, parsed, next, next_acc)
+          {:next, next} -> fetch_issue_with_items(config, token, parsed, status_field_name, next, next_acc)
           :invalid_cursor -> pagination_cursor_error()
         end
 
@@ -480,12 +521,12 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
-  defp match_single_project_item(config, issue_node, project_items) do
+  defp match_single_project_item(config, issue_node, project_items, field) do
     matches = Enum.filter(project_items, &(get_in(&1, ["project", "id"]) == config.project_id))
 
     case matches do
       [item] ->
-        {:ok, build_normalized_issue(config, issue_node, item)}
+        {:ok, build_normalized_issue(config, issue_node, item, field)}
 
       [] ->
         ref = "#{config.owner}/#{config.repo}##{issue_node["number"]}"
@@ -519,7 +560,7 @@ defmodule SymphonyT3.GitHubProject do
      %{ref: issue.ref, issue_state: issue.issue_state}}
   end
 
-  defp apply_or_skip_transition(config, token, parsed, issue, canonical_from, canonical_to) do
+  defp apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to) do
     cond do
       same_name?(issue.state, canonical_to) ->
         {:ok, %{ref: issue.ref, from: canonical_from, to: canonical_to, status: issue.state, changed: false}}
@@ -529,14 +570,14 @@ defmodule SymphonyT3.GitHubProject do
          %{ref: issue.ref, current: issue.state, expected_from: canonical_from, to: canonical_to}}
 
       true ->
-        mutate_and_verify_status(config, token, parsed, issue, canonical_from, canonical_to)
+        mutate_and_verify_status(config, token, parsed, field, issue, canonical_from, canonical_to)
     end
   end
 
-  defp mutate_and_verify_status(config, token, parsed, issue, canonical_from, canonical_to) do
-    with {:ok, {field_id, option_id}} <- resolve_field_and_option(config, token, canonical_to),
-         :ok <- execute_status_mutation(config, token, issue.project_item_id, field_id, option_id),
-         {:ok, readback} <- fetch_single_project_issue(config, token, parsed) do
+  defp mutate_and_verify_status(config, token, parsed, field, issue, canonical_from, canonical_to) do
+    with {:ok, option} <- select_field_option(field, canonical_to),
+         :ok <- execute_status_mutation(config, token, issue.project_item_id, field["id"], option["id"]),
+         {:ok, readback} <- fetch_single_project_issue(config, token, parsed, field) do
       verify_readback(issue.ref, canonical_from, canonical_to, readback.state)
     end
   end
@@ -547,14 +588,6 @@ defmodule SymphonyT3.GitHubProject do
     else
       {:error, :readback_mismatch, "Readback status #{inspect(readback_state)} did not match #{canonical_to}",
        %{ref: ref, expected: canonical_to, actual: readback_state}}
-    end
-  end
-
-  defp resolve_field_and_option(config, token, canonical_to) do
-    with {:ok, project} <- fetch_project_fields(config, token, nil, []),
-         {:ok, field} <- select_status_field(project.fields, config),
-         {:ok, option} <- select_field_option(field, canonical_to) do
-      {:ok, {field["id"], option["id"]}}
     end
   end
 

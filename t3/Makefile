@@ -26,4 +26,12 @@ smoke:
 	$(MIX) escript.build
 	node test/cli_smoke.mjs
 
-all: deps fmt-check specs lint compile coverage dialyzer smoke
+all:
+	$(MAKE) deps
+	$(MAKE) fmt-check
+	$(MAKE) compile
+	$(MAKE) specs
+	$(MAKE) lint
+	$(MAKE) coverage
+	$(MAKE) dialyzer
+	$(MAKE) smoke

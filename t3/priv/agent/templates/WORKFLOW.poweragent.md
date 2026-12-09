@@ -1,6 +1,6 @@
 ---
 t3:
-  repository: PowerAgentOrg/PowerAgent
+  repository: fuyou-lxm/PowerAgent
   project_id: PVT_kwDOExamplePowerAgent
   status_field: Status
   max_concurrent_agents: 3
@@ -28,17 +28,19 @@ Current Project Status: `{{ issue.state }}`
 
 ## Execution Protocol
 
-1. Immediately claim the issue on the GitHub Project board before editing code:
+Replace `/abs/path/to/symphony-t3` and `/abs/path/to/WORKFLOW.md` with the Machine A paths (or put `symphony-t3` on `PATH` once `WORKFLOW.md` lives in the target repository).
+
+1. Claim the issue on the GitHub Project board before editing code (both on initial `Todo` dispatch and on `Rework` resume):
    ```bash
-   symphony-t3 --workflow WORKFLOW.md issue status "{{ issue.identifier }}" --from "{{ issue.state }}" --to "In Progress"
+   /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue status "{{ issue.identifier }}" --from "{{ issue.state }}" --to "In Progress"
    ```
-   If this command exits with code `3` (`state_conflict`) or `5` (`issue_closed`), stop immediately and report the conflict.
+   If this command exits with code `3` (`state_conflict`) or `5` (`issue_closed`), stop immediately and report the conflict in T3.
 
-2. Read and execute `.agents/skills/lead/SKILL.md` end-to-end for `{{ issue.url }}` inside this isolated worktree.
+2. Read and execute `.agents/skills/lead/SKILL.md` end-to-end for `{{ issue.url }}` inside this isolated worktree. Keep approvals and feedback in T3 rather than GitHub Issue comments.
 
-3. Once implementation, verification, and pull request checks are ready for review, transition the issue to `In Review`:
+3. Once implementation, verification, and pull request checks are ready for review, move the issue to `In Review`:
    ```bash
-   symphony-t3 --workflow WORKFLOW.md issue status "{{ issue.identifier }}" --from "In Progress" --to "In Review"
+   /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue status "{{ issue.identifier }}" --from "In Progress" --to "In Review"
    ```
 
-4. Never transition an issue directly to `Done` unless explicitly authorized by repository workflow policy.
+4. Never move an issue directly to `Done` unless explicitly authorized by the human operator in T3.

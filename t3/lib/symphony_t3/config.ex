@@ -7,6 +7,17 @@ defmodule SymphonyT3.Config do
   @default_endpoint "https://api.github.com/graphql"
   @default_max_concurrent_agents 1
   @state_categories [:dispatch, :in_progress, :resume, :hold, :terminal]
+  @allowed_t3_keys [
+    "repository",
+    "project_id",
+    "status_field",
+    "status_field_id",
+    "endpoint",
+    "token_env",
+    "max_concurrent_agents",
+    "states"
+  ]
+  @allowed_state_keys ["dispatch", "in_progress", "resume", "hold", "terminal"]
 
   @type role :: :dispatch | :in_progress | :resume | :hold | :terminal
 
@@ -59,12 +70,13 @@ defmodule SymphonyT3.Config do
 
   @spec from_workflow(term()) :: {:ok, t()} | {:error, :invalid_config, String.t(), map()}
   def from_workflow(%{"t3" => t3}) when is_map(t3) do
-    with {:ok, {repository, owner, repo}} <- parse_repository(Map.get(t3, "repository")),
+    with :ok <- reject_unknown_keys(t3, @allowed_t3_keys, "t3"),
+         {:ok, {repository, owner, repo}} <- parse_repository(Map.get(t3, "repository")),
          {:ok, project_id} <- parse_required_string(Map.get(t3, "project_id"), "t3.project_id"),
          {:ok, status_field} <-
            parse_defaulted_string(Map.get(t3, "status_field"), @default_status_field, "t3.status_field"),
          {:ok, status_field_id} <- parse_optional_string(Map.get(t3, "status_field_id"), "t3.status_field_id"),
-         {:ok, endpoint} <- parse_defaulted_string(Map.get(t3, "endpoint"), @default_endpoint, "t3.endpoint"),
+         {:ok, endpoint} <- parse_endpoint(Map.get(t3, "endpoint")),
          {:ok, token_env} <- parse_optional_string(Map.get(t3, "token_env"), "t3.token_env"),
          {:ok, max_concurrent_agents} <- parse_max_concurrent_agents(Map.get(t3, "max_concurrent_agents")),
          {:ok, {states, state_roles}} <- parse_states(t3) do
@@ -156,6 +168,35 @@ defmodule SymphonyT3.Config do
   defp parse_optional_string(nil, _field), do: {:ok, nil}
   defp parse_optional_string(value, field), do: parse_required_string(value, field)
 
+  defp reject_unknown_keys(map, allowed, scope) do
+    unknown =
+      map
+      |> Map.keys()
+      |> Enum.reject(&(&1 in allowed))
+      |> Enum.sort()
+
+    if unknown == [] do
+      :ok
+    else
+      {:error, :invalid_config, "Unknown keys in #{scope}: #{Enum.join(unknown, ", ")}",
+       %{field: scope, unknown_keys: unknown}}
+    end
+  end
+
+  defp parse_endpoint(nil), do: {:ok, @default_endpoint}
+
+  defp parse_endpoint(value) do
+    with {:ok, endpoint} <- parse_required_string(value, "t3.endpoint") do
+      case URI.parse(endpoint) do
+        %URI{scheme: scheme, host: host} when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+          {:ok, endpoint}
+
+        _ ->
+          {:error, :invalid_config, "t3.endpoint must be a valid http or https URL", %{field: "t3.endpoint"}}
+      end
+    end
+  end
+
   defp parse_max_concurrent_agents(nil), do: {:ok, @default_max_concurrent_agents}
 
   defp parse_max_concurrent_agents(value) when is_integer(value) and value > 0 do
@@ -177,13 +218,14 @@ defmodule SymphonyT3.Config do
   end
 
   defp extract_states_source(t3) do
-    if Map.has_key?(t3, "states") do
-      case Map.get(t3, "states") do
-        states when is_map(states) -> {:ok, states}
-        _ -> {:error, :invalid_config, "t3.states must be a map", %{field: "t3.states"}}
-      end
-    else
-      {:ok, t3}
+    case Map.get(t3, "states") do
+      states when is_map(states) ->
+        with :ok <- reject_unknown_keys(states, @allowed_state_keys, "t3.states") do
+          {:ok, states}
+        end
+
+      _ ->
+        {:error, :invalid_config, "t3.states must be a map", %{field: "t3.states"}}
     end
   end
 

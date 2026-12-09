@@ -7,7 +7,21 @@ defmodule SymphonyT3.Plan do
   alias SymphonyT3.Config
   alias SymphonyT3.IssueRef
 
-  @valid_thread_statuses ["running", "idle", "error", "archived"]
+  @status_map %{
+    "running" => "running",
+    "preparing" => "running",
+    "queued" => "running",
+    "starting" => "running",
+    "idle" => "idle",
+    "waiting" => "idle",
+    "completed" => "idle",
+    "interrupted" => "idle",
+    "cancelled" => "idle",
+    "rolled_back" => "idle",
+    "error" => "error",
+    "failed" => "error",
+    "archived" => "archived"
+  }
 
   @type thread :: %{
           thread_id: String.t(),
@@ -50,10 +64,9 @@ defmodule SymphonyT3.Plan do
 
   @spec compute([map()], [thread()], Config.t()) :: result()
   def compute(issues, threads, %Config{} = config) when is_list(issues) and is_list(threads) do
-    active_threads =
-      threads
-      |> Enum.reject(&(&1.status == "archived"))
-      |> Enum.sort_by(& &1.thread_id)
+    {archived_threads, raw_active} = Enum.split_with(threads, &(&1.status == "archived"))
+    active_threads = Enum.sort_by(raw_active, & &1.thread_id)
+    archived_counts = Enum.frequencies_by(archived_threads, & &1.issue_ref)
 
     running_count = Enum.count(active_threads, &(&1.status == "running"))
     initial_slots = max(0, config.max_concurrent_agents - running_count)
@@ -61,13 +74,13 @@ defmodule SymphonyT3.Plan do
     sorted_issues = Enum.sort_by(issues, & &1.number)
 
     release_actions = build_release_actions(sorted_issues, threads_by_ref, config)
-    report_actions = build_report_actions(sorted_issues, threads_by_ref, config)
+    report_actions = build_report_actions(sorted_issues, active_threads, threads_by_ref, config)
 
     {resume_actions, slots_after_resume, skipped_resume} =
       build_resume_actions(sorted_issues, threads_by_ref, config, initial_slots)
 
     {dispatch_actions, final_slots, skipped_dispatch} =
-      build_dispatch_actions(sorted_issues, threads_by_ref, config, slots_after_resume)
+      build_dispatch_actions(sorted_issues, threads_by_ref, archived_counts, config, slots_after_resume)
 
     actions = release_actions ++ report_actions ++ resume_actions ++ dispatch_actions
 
@@ -126,8 +139,15 @@ defmodule SymphonyT3.Plan do
     {:error, :invalid_threads, "Thread entry is missing a string thread_id", %{}}
   end
 
-  defp parse_thread_status(status, _thread_id) when status in @valid_thread_statuses do
-    {:ok, status}
+  defp parse_thread_status(status, thread_id) when is_binary(status) do
+    case Map.fetch(@status_map, status) do
+      {:ok, normalized} ->
+        {:ok, normalized}
+
+      :error ->
+        {:error, :invalid_threads, "Invalid thread status #{inspect(status)} for thread #{thread_id}",
+         %{thread_id: thread_id, status: status}}
+    end
   end
 
   defp parse_thread_status(status, thread_id) do
@@ -140,33 +160,37 @@ defmodule SymphonyT3.Plan do
     title = Map.get(entry, "title")
 
     if (is_nil(raw_ref) or is_binary(raw_ref)) and (is_nil(title) or is_binary(title)) do
-      resolve_validated_ref_fields(raw_ref, title, config, thread_id)
+      {:ok, resolve_validated_ref_fields(raw_ref, title, config)}
     else
       {:error, :invalid_threads, "Thread issue_ref and title must be strings when provided", %{thread_id: thread_id}}
     end
   end
 
-  defp resolve_validated_ref_fields(raw_ref, title, config, thread_id) do
+  defp resolve_validated_ref_fields(raw_ref, title, config) do
     trimmed_ref = if is_binary(raw_ref), do: String.trim(raw_ref), else: ""
 
-    if trimmed_ref != "" do
-      parse_explicit_issue_ref(trimmed_ref, config, thread_id)
-    else
-      {:ok, extract_matching_title_ref(title, config)}
+    case parse_matching_ref(trimmed_ref, config) do
+      {:ok, ref} -> ref
+      :none -> extract_matching_title_ref(title, config)
     end
   end
 
-  defp parse_explicit_issue_ref(trimmed_ref, config, thread_id) do
+  defp parse_matching_ref("", _config), do: :none
+
+  defp parse_matching_ref(trimmed_ref, config) do
     case IssueRef.parse(trimmed_ref, config) do
       {:ok, %{ref: ref}} ->
         {:ok, ref}
 
-      {:error, :not_found} ->
-        {:ok, nil}
+      _ ->
+        parse_matching_url(trimmed_ref, config)
+    end
+  end
 
-      {:error, :usage} ->
-        {:error, :invalid_threads, "Invalid issue_ref #{inspect(trimmed_ref)} on thread #{thread_id}",
-         %{thread_id: thread_id, issue_ref: trimmed_ref}}
+  defp parse_matching_url(trimmed_ref, config) do
+    case IssueRef.parse_url(trimmed_ref, config) do
+      {:ok, %{ref: ref}} -> {:ok, ref}
+      _ -> :none
     end
   end
 
@@ -204,15 +228,32 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp build_report_actions(sorted_issues, threads_by_ref, config) do
-    Enum.flat_map(sorted_issues, fn issue ->
-      if closed_or_terminal?(issue, config) do
-        []
-      else
-        attached = Map.get(threads_by_ref, issue.ref, [])
-        report_for_open_issue(issue, attached, config)
-      end
-    end)
+  defp build_report_actions(sorted_issues, active_threads, threads_by_ref, config) do
+    known_refs = MapSet.new(sorted_issues, & &1.ref)
+
+    issue_reports =
+      Enum.flat_map(sorted_issues, fn issue ->
+        if closed_or_terminal?(issue, config) do
+          []
+        else
+          attached = Map.get(threads_by_ref, issue.ref, [])
+          report_for_open_issue(issue, attached, config)
+        end
+      end)
+
+    orphan_reports =
+      active_threads
+      |> Enum.filter(fn thread -> thread.status == "error" and not MapSet.member?(known_refs, thread.issue_ref) end)
+      |> Enum.map(fn thread ->
+        %{
+          action: "report",
+          issue_ref: thread.issue_ref,
+          thread_id: thread.thread_id,
+          reason: "orphan_thread_error"
+        }
+      end)
+
+    issue_reports ++ orphan_reports
   end
 
   defp report_for_open_issue(issue, attached, config) do
@@ -228,18 +269,33 @@ defmodule SymphonyT3.Plan do
         }
       end)
 
-    if attached == [] and role_for(issue, config) == :resume do
-      error_reports ++
-        [
-          %{
-            action: "report",
-            issue_ref: issue.ref,
-            thread_id: nil,
-            reason: "missing_thread_for_resume"
-          }
-        ]
-    else
-      error_reports
+    role = role_for(issue, config)
+
+    cond do
+      attached == [] and role == :resume ->
+        error_reports ++
+          [
+            %{
+              action: "report",
+              issue_ref: issue.ref,
+              thread_id: nil,
+              reason: "missing_thread_for_resume"
+            }
+          ]
+
+      role == :dispatch and attached != [] and Enum.all?(attached, &(&1.status == "idle")) ->
+        error_reports ++
+          [
+            %{
+              action: "report",
+              issue_ref: issue.ref,
+              thread_id: hd(attached).thread_id,
+              reason: "dispatch_thread_idle"
+            }
+          ]
+
+      true ->
+        error_reports
     end
   end
 
@@ -250,12 +306,14 @@ defmodule SymphonyT3.Plan do
 
         case resumable_thread(issue, attached, config) do
           {:ok, thread} when slots > 0 ->
+            revision = Map.get(issue, :status_updated_at) || Map.get(issue, :updated_at) || "none"
+
             action = %{
               action: "resume",
               issue_ref: issue.ref,
               thread_id: thread.thread_id,
               status: issue.state,
-              client_request_id: "resume:#{issue.ref}:#{issue.updated_at || "none"}"
+              client_request_id: "resume:#{issue.ref}:#{revision}"
             }
 
             {[action | acc], slots - 1, skipped}
@@ -284,7 +342,7 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp build_dispatch_actions(sorted_issues, threads_by_ref, config, initial_slots) do
+  defp build_dispatch_actions(sorted_issues, threads_by_ref, archived_counts, config, initial_slots) do
     {reversed_actions, slots, skipped} =
       Enum.reduce(sorted_issues, {[], initial_slots, 0}, fn issue, {acc, slots, skipped} ->
         attached = Map.get(threads_by_ref, issue.ref, [])
@@ -300,7 +358,7 @@ defmodule SymphonyT3.Plan do
               title: "[#{issue.ref}] #{issue.title}",
               url: issue.url,
               status: issue.state,
-              client_request_id: issue.ref
+              client_request_id: dispatch_request_id(issue.ref, archived_counts)
             }
 
             {[action | acc], slots - 1, skipped}
@@ -311,6 +369,13 @@ defmodule SymphonyT3.Plan do
       end)
 
     {Enum.reverse(reversed_actions), slots, skipped}
+  end
+
+  defp dispatch_request_id(ref, archived_counts) do
+    case Map.get(archived_counts, ref, 0) do
+      0 -> ref
+      count -> "#{ref}:re:#{count}"
+    end
   end
 
   defp dispatchable?(issue, attached, config) do

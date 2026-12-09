@@ -33,10 +33,11 @@ defmodule SymphonyT3.Core do
 
   @spec load_workflow(Path.t()) :: {:ok, workflow_data()} | {:error, term()}
   def load_workflow(path) when is_binary(path) do
-    :ok = Workflow.set_workflow_file_path(path)
+    expanded = Path.expand(path)
 
-    case Workflow.load(path) do
+    case Workflow.load(expanded) do
       {:ok, %{config: config, prompt_template: prompt_template}} ->
+        :ok = Workflow.set_workflow_file_path(expanded)
         {:ok, %{config: config, prompt_template: prompt_template}}
 
       {:error, reason} ->
@@ -79,15 +80,19 @@ defmodule SymphonyT3.Core do
         retry: false
       ] ++ ssl_connect_options()
 
-    case Req.post(endpoint, req_opts) do
-      {:ok, %{status: status, body: body}} when status in 200..299 ->
-        decode_graphql_body(body)
+    try do
+      case Req.post(endpoint, req_opts) do
+        {:ok, %{status: status, body: body}} when status in 200..299 ->
+          decode_graphql_body(body)
 
-      {:ok, %{status: status}} ->
-        {:error, {:http_status, status}}
+        {:ok, %{status: status}} ->
+          {:error, {:http_status, status}}
 
-      {:error, error} ->
-        {:error, {:transport_error, Exception.message(error)}}
+        {:error, error} ->
+          {:error, {:transport_error, Exception.message(error)}}
+      end
+    rescue
+      error -> {:error, {:transport_error, Exception.message(error)}}
     end
   end
 
@@ -127,8 +132,9 @@ defmodule SymphonyT3.Core do
 
   defp ssl_connect_options do
     case System.get_env("SSL_CERT_FILE") do
-      path when is_binary(path) and path != "" ->
-        [connect_options: [transport_opts: [cacertfile: path]]]
+      path when is_binary(path) ->
+        trimmed = String.trim(path)
+        if trimmed != "", do: [connect_options: [transport_opts: [cacertfile: trimmed]]], else: []
 
       _ ->
         []

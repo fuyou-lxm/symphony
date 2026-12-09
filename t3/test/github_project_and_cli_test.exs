@@ -94,7 +94,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     defp handle_project_items(vars, state) do
       cond do
-        state.project_missing ->
+        state.project_missing or state.items_project_missing ->
           {200, %{"data" => %{"node" => nil}}}
 
         state.bad_items_cursor ->
@@ -107,6 +107,12 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
           {200, %{"data" => %{"node" => node}}}
 
         vars["after"] == nil ->
+          first_item =
+            case Enum.at(state.items, 0) do
+              nil -> nil
+              item -> apply_field_name_filter(item, vars["statusFieldName"], state.fields)
+            end
+
           non_issue_nodes = [
             %{
               "id" => "PVTI_draft",
@@ -123,7 +129,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
               "fieldValueByName" => %{"name" => "Todo", "optionId" => "opt-todo"},
               "content" => issue_content(999, "Other/Repo", "OPEN", "Other", false)
             },
-            Enum.at(state.items, 0)
+            first_item
           ]
 
           node = %{
@@ -138,16 +144,29 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
           {200, %{"data" => %{"node" => node}}}
 
         vars["after"] == "items-p2" ->
+          rest_items =
+            state.items
+            |> Enum.drop(1)
+            |> Enum.map(&apply_field_name_filter(&1, vars["statusFieldName"], state.fields))
+
           node = %{
             "__typename" => "ProjectV2",
             "id" => state.project_id,
             "items" => %{
               "pageInfo" => %{"hasNextPage" => false, "endCursor" => nil},
-              "nodes" => Enum.drop(state.items, 1)
+              "nodes" => rest_items
             }
           }
 
           {200, %{"data" => %{"node" => node}}}
+      end
+    end
+
+    defp apply_field_name_filter(item, queried_name, fields) do
+      if Enum.any?(fields, &(&1["name"] == queried_name)) do
+        item
+      else
+        Map.put(item, "fieldValueByName", nil)
       end
     end
 
@@ -168,18 +187,23 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
           respond_get_issue_pages(vars["after"], issue_node, items, state.bad_issue_items_cursor)
 
         true ->
-          respond_from_stored_items(vars["after"], number, state)
+          respond_from_stored_items(vars["after"], vars["statusFieldName"], number, state)
       end
     end
 
-    defp respond_from_stored_items(after_cursor, number, state) do
+    defp respond_from_stored_items(after_cursor, queried_name, number, state) do
       case Enum.filter(state.items, &(get_in(&1, ["content", "number"]) == number)) do
         [] ->
           {200, %{"data" => %{"repository" => %{"issue" => nil}}}}
 
         matching_items ->
           issue_node = Map.fetch!(hd(matching_items), "content")
-          project_items = Enum.map(matching_items, &to_issue_project_item(&1, state.project_id))
+
+          project_items =
+            matching_items
+            |> Enum.map(&apply_field_name_filter(&1, queried_name, state.fields))
+            |> Enum.map(&to_issue_project_item(&1, state.project_id))
+
           respond_get_issue_pages(after_cursor, issue_node, project_items, state.bad_issue_items_cursor)
       end
     end
@@ -234,7 +258,10 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
           option_name = find_option_name(state.fields, vars["fieldId"], vars["optionId"])
 
           updated_items =
-            Enum.map(state.items, &update_matching_item(&1, vars["itemId"], option_name, vars["optionId"]))
+            Enum.map(
+              state.items,
+              &update_matching_item(&1, vars["itemId"], vars["fieldId"], option_name, vars["optionId"])
+            )
 
           reply =
             {200, %{"data" => %{"updateProjectV2ItemFieldValue" => %{"projectV2Item" => %{"id" => vars["itemId"]}}}}}
@@ -243,9 +270,14 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       end
     end
 
-    defp update_matching_item(item, item_id, option_name, option_id) do
+    defp update_matching_item(item, item_id, field_id, option_name, option_id) do
       if item["id"] == item_id do
-        Map.put(item, "fieldValueByName", %{"name" => option_name, "optionId" => option_id})
+        Map.put(item, "fieldValueByName", %{
+          "name" => option_name,
+          "optionId" => option_id,
+          "updatedAt" => "2026-12-09T12:00:00Z",
+          "field" => %{"id" => field_id}
+        })
       else
         item
       end
@@ -301,10 +333,17 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     issue_state = Keyword.get(opts, :issue_state, "OPEN")
     title = Keyword.get(opts, :title, "Issue #{number}")
     truncated? = Keyword.get(opts, :labels_truncated, false)
+    field_id = Keyword.get(opts, :field_id, "PVTSSF_status")
+    status_updated_at = Keyword.get(opts, :status_updated_at, "2026-12-09T03:00:00Z")
 
     field_val =
       if is_binary(status_name) do
-        %{"name" => status_name, "optionId" => "opt-#{String.downcase(status_name)}"}
+        %{
+          "name" => status_name,
+          "optionId" => "opt-#{String.downcase(status_name)}",
+          "updatedAt" => status_updated_at,
+          "field" => %{"id" => field_id}
+        }
       else
         nil
       end
@@ -329,6 +368,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       extra_repo_issues: %{},
       mode: :normal,
       project_missing: false,
+      items_project_missing: false,
       bad_fields_cursor: false,
       bad_items_cursor: false,
       bad_issue_items_cursor: false,
@@ -340,7 +380,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     }
 
     {:ok, _} = Application.ensure_all_started(:bandit)
-    {:ok, agent} = Agent.start_link(fn -> initial_state end)
+    agent = start_supervised!({Agent, fn -> initial_state end})
     {:ok, server} = Bandit.start_link(plug: {FakeGitHubServer, agent}, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
     endpoint = "http://127.0.0.1:#{port}/graphql"
@@ -355,7 +395,6 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     on_exit(fn ->
       if orig_token, do: System.put_env("GITHUB_TOKEN", orig_token), else: System.delete_env("GITHUB_TOKEN")
-      if Process.alive?(agent), do: Agent.stop(agent)
       File.rm_rf!(dir)
     end)
 
@@ -379,7 +418,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     {:ok, agent: agent, endpoint: endpoint, dir: dir, workflow_path: workflow_path, config: config}
   end
 
-  defp workflow_markdown(endpoint, extra_t3 \\ "") do
+  defp workflow_markdown(endpoint) do
     """
     ---
     t3:
@@ -387,7 +426,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       project_id: PVT_1
       endpoint: #{endpoint}
       max_concurrent_agents: 2
-    #{extra_t3}  states:
+      states:
         dispatch: [Todo]
         in_progress: [In Progress]
         resume: [Rework]
@@ -460,8 +499,45 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     Agent.update(ctx.agent, &%{&1 | bad_items_cursor: true})
     assert {:error, :tracker_error, _, _} = GitHubProject.list_issues(ctx.config)
 
-    Agent.update(ctx.agent, &%{&1 | bad_items_cursor: false, project_missing: true})
+    Agent.update(ctx.agent, &%{&1 | bad_items_cursor: false, items_project_missing: true})
     assert {:error, :not_found, _, _} = GitHubProject.list_issues(ctx.config)
+
+    Agent.update(ctx.agent, fn s ->
+      %{
+        s
+        | items_project_missing: false,
+          items: [project_item("PVTI_10_dup", 10, "Todo"), project_item("PVTI_10", 10, "Todo")]
+      }
+    end)
+
+    assert {:error, :ambiguous_binding, _, %{ref: "Acme/PowerAgent#10"}} = GitHubProject.list_issues(ctx.config)
+  end
+
+  test "status_field_id resolves renamed fields across list, get, and set_status, and fails loudly when missing", ctx do
+    Agent.update(ctx.agent, fn s ->
+      [field] = s.fields
+      %{s | fields: [%{field | "name" => "Stage"}]}
+    end)
+
+    assert {:error, :ambiguous_binding, _, _} = GitHubProject.list_issues(ctx.config)
+    assert {:error, :ambiguous_binding, _, _} = GitHubProject.get_issue(ctx.config, "Acme/PowerAgent#10")
+
+    by_id_cfg = %{ctx.config | status_field_id: "PVTSSF_status"}
+    assert {:ok, listed} = GitHubProject.list_issues(by_id_cfg)
+    assert Enum.find(listed, &(&1.number == 10)).state == "Todo"
+    assert Enum.find(listed, &(&1.number == 10)).status_updated_at == "2026-12-09T03:00:00Z"
+
+    assert {:ok, fetched} = GitHubProject.get_issue(by_id_cfg, "Acme/PowerAgent#10")
+    assert fetched.state == "Todo"
+
+    assert {:ok, %{changed: true, status: "In Progress"}} =
+             GitHubProject.set_status(by_id_cfg, "Acme/PowerAgent#10", "Todo", "In Progress")
+
+    Agent.update(ctx.agent, fn s ->
+      %{s | items: [project_item("PVTI_99", 99, "Todo", field_id: "PVTSSF_other")]}
+    end)
+
+    assert {:ok, [%{number: 99, state: nil, status_updated_at: nil}]} = GitHubProject.list_issues(by_id_cfg)
   end
 
   test "issues get handles found, wrong repo, not in project, ambiguous items, and GraphQL errors", ctx do
@@ -638,14 +714,37 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert String.contains?(prompt_retry, "attempt=3")
   end
 
-  test "CLI validates usage, invalid workflows, invalid threads files, prompt template errors, logger, and exit codes",
+  test "CLI validates usage, invalid workflows, invalid threads files, prompt template errors, logger, rescue, and exit codes",
        ctx do
     assert {:ok, %{name: "symphony-t3"}} = CLI.evaluate(["--help"])
+    assert {:ok, %{name: "symphony-t3"}} = CLI.evaluate(["-h"])
     assert {:ok, {:ok, %{config: %{type: :standard_error}}}} = {:ok, :logger.get_handler_config(:default)}
+
+    {:ok, saved_handler} = :logger.get_handler_config(:default)
+    :ok = :logger.remove_handler(:default)
+
+    try do
+      assert {:ok, %{name: "symphony-t3"}} = CLI.evaluate(["--help"])
+    after
+      restored = Map.drop(saved_handler, [:id, :module])
+      :ok = :logger.add_handler(:default, :logger_std_h, restored)
+    end
+
+    assert {:ok, _} = CLI.evaluate(["--workflow=#{ctx.workflow_path}", "doctor"])
 
     assert {:error, :usage, _, _} = CLI.evaluate([])
     assert {:error, :usage, _, _} = CLI.evaluate(["--workflow"])
+    assert {:error, :usage, _, _} = CLI.evaluate(["--workflow", "--help"])
     assert {:error, :usage, _, _} = CLI.evaluate(["--workflow", "   ", "doctor"])
+    assert {:error, :usage, _, _} = CLI.evaluate(["--workflow=", "doctor"])
+
+    assert {:error, :usage, _, _} =
+             CLI.evaluate(["--workflow", ctx.workflow_path, "--workflow", ctx.workflow_path, "doctor"])
+
+    assert {:error, :usage, _, _} =
+             CLI.evaluate(["--workflow", ctx.workflow_path, "--workflow=#{ctx.workflow_path}", "doctor"])
+
+    assert {:error, :usage, _, _} = CLI.evaluate(["unknown"])
     assert {:error, :usage, _, _} = CLI.evaluate(["--workflow", ctx.workflow_path, "unknown"])
     assert {:error, :usage, _, _} = CLI.evaluate(["--workflow", ctx.workflow_path, "issues", "list", "--bad"])
     assert {:error, :usage, _, _} = CLI.evaluate(["--workflow", ctx.workflow_path, "issues", "list", "--open", "--all"])
@@ -737,6 +836,8 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     assert {:error, :invalid_config, _, _} =
              CLI.evaluate(["--workflow", ephemeral_wf, "prompt", "Acme/PowerAgent#10"])
+
+    assert {:error, :internal, _, _} = CLI.evaluate(["--workflow", :not_a_binary])
 
     assert CLI.exit_code(:tracker_error) == 1
     assert CLI.exit_code(:readback_mismatch) == 1

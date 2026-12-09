@@ -31,9 +31,12 @@ defmodule SymphonyT3.CLI do
   def evaluate(args) when is_list(args) do
     configure_logger()
 
-    with {:ok, {workflow_path, rest}} <- split_workflow_arg(args, @default_workflow, []) do
-      dispatch_command(workflow_path, rest)
+    with {:ok, {workflow_path, rest}} <- split_workflow_arg(args, nil, []),
+         {:ok, command} <- parse_command(rest) do
+      dispatch_command(workflow_path || @default_workflow, command)
     end
+  rescue
+    error -> {:error, :internal, Exception.message(error), %{}}
   end
 
   @spec exit_code(atom()) :: pos_integer()
@@ -54,12 +57,43 @@ defmodule SymphonyT3.CLI do
         cleaned = Map.drop(handler, [:id, :module])
         config = put_in(cleaned, [:config, :type], :standard_error)
         :ok = :logger.add_handler(:default, :logger_std_h, config)
+
+      {:error, _} ->
+        :ok
     end
   end
 
   defp split_workflow_arg([], workflow_path, acc), do: {:ok, {workflow_path, Enum.reverse(acc)}}
 
-  defp split_workflow_arg(["--workflow", path | rest], _workflow_path, acc) do
+  defp split_workflow_arg(["--workflow" | _rest], existing, _acc) when is_binary(existing) do
+    {:error, :usage, "--workflow may only be specified once", %{}}
+  end
+
+  defp split_workflow_arg(["--workflow=" <> _path | _rest], existing, _acc) when is_binary(existing) do
+    {:error, :usage, "--workflow may only be specified once", %{}}
+  end
+
+  defp split_workflow_arg(["--workflow=" <> path | rest], nil, acc) do
+    validate_workflow_path(path, rest, acc)
+  end
+
+  defp split_workflow_arg(["--workflow", path | rest], nil, acc) do
+    if String.starts_with?(path, "-") do
+      {:error, :usage, "--workflow requires a file path", %{}}
+    else
+      validate_workflow_path(path, rest, acc)
+    end
+  end
+
+  defp split_workflow_arg(["--workflow"], nil, _acc) do
+    {:error, :usage, "--workflow requires a file path", %{}}
+  end
+
+  defp split_workflow_arg([arg | rest], workflow_path, acc) do
+    split_workflow_arg(rest, workflow_path, [arg | acc])
+  end
+
+  defp validate_workflow_path(path, rest, acc) do
     trimmed = String.trim(path)
 
     if trimmed == "" do
@@ -69,15 +103,45 @@ defmodule SymphonyT3.CLI do
     end
   end
 
-  defp split_workflow_arg(["--workflow"], _workflow_path, _acc) do
-    {:error, :usage, "--workflow requires a file path", %{}}
+  defp parse_command([flag]) when flag in ["--help", "-h"], do: {:ok, :help}
+
+  defp parse_command([]) do
+    {:error, :usage, "Missing command; run symphony-t3 --help for usage", %{}}
   end
 
-  defp split_workflow_arg([arg | rest], workflow_path, acc) do
-    split_workflow_arg(rest, workflow_path, [arg | acc])
+  defp parse_command(["doctor"]), do: {:ok, :doctor}
+
+  defp parse_command(["issues", "list" | flag_args]) do
+    with {:ok, list_opts} <- parse_issues_list_flags(flag_args) do
+      {:ok, {:issues_list, list_opts}}
+    end
   end
 
-  defp dispatch_command(_workflow_path, ["--help"]) do
+  defp parse_command(["issues", "get", ref]), do: {:ok, {:issues_get, ref}}
+
+  defp parse_command(["plan" | flag_args]) do
+    with {:ok, threads_path} <- parse_plan_flags(flag_args) do
+      {:ok, {:plan, threads_path}}
+    end
+  end
+
+  defp parse_command(["prompt", ref | flag_args]) do
+    with {:ok, prompt_opts} <- parse_prompt_flags(flag_args) do
+      {:ok, {:prompt, ref, prompt_opts}}
+    end
+  end
+
+  defp parse_command(["issue", "status", ref | flag_args]) do
+    with {:ok, {from, to}} <- parse_status_flags(flag_args) do
+      {:ok, {:issue_status, ref, from, to}}
+    end
+  end
+
+  defp parse_command(args) do
+    {:error, :usage, "Invalid command or arguments: #{Enum.join(args, " ")}", %{}}
+  end
+
+  defp dispatch_command(_workflow_path, :help) do
     {:ok,
      %{
        name: "symphony-t3",
@@ -93,13 +157,9 @@ defmodule SymphonyT3.CLI do
      }}
   end
 
-  defp dispatch_command(_workflow_path, []) do
-    {:error, :usage, "Missing command; run symphony-t3 --help for usage", %{}}
-  end
-
-  defp dispatch_command(workflow_path, args) do
+  defp dispatch_command(workflow_path, command) do
     with {:ok, config} <- load_config(workflow_path) do
-      execute_command(args, config)
+      execute_command(command, config)
     end
   end
 
@@ -116,41 +176,31 @@ defmodule SymphonyT3.CLI do
     end
   end
 
-  defp execute_command(["doctor"], config), do: GitHubProject.doctor(config)
+  defp execute_command(:doctor, config), do: GitHubProject.doctor(config)
 
-  defp execute_command(["issues", "list" | flag_args], config) do
-    with {:ok, list_opts} <- parse_issues_list_flags(flag_args) do
-      GitHubProject.list_issues(config, list_opts)
-    end
+  defp execute_command({:issues_list, list_opts}, config) do
+    GitHubProject.list_issues(config, list_opts)
   end
 
-  defp execute_command(["issues", "get", ref], config), do: GitHubProject.get_issue(config, ref)
+  defp execute_command({:issues_get, ref}, config), do: GitHubProject.get_issue(config, ref)
 
-  defp execute_command(["plan" | flag_args], config) do
-    with {:ok, threads_path} <- parse_plan_flags(flag_args),
-         {:ok, raw_threads} <- read_threads_json(threads_path),
+  defp execute_command({:plan, threads_path}, config) do
+    with {:ok, raw_threads} <- read_threads_json(threads_path),
          {:ok, threads} <- Plan.parse_threads(raw_threads, config),
          {:ok, issues} <- GitHubProject.list_issues(config, open_only: false) do
       {:ok, Plan.compute(issues, threads, config)}
     end
   end
 
-  defp execute_command(["prompt", ref | flag_args], config) do
-    with {:ok, prompt_opts} <- parse_prompt_flags(flag_args),
-         {:ok, issue} <- GitHubProject.get_issue(config, ref),
+  defp execute_command({:prompt, ref, prompt_opts}, config) do
+    with {:ok, issue} <- GitHubProject.get_issue(config, ref),
          {:ok, prompt} <- render_issue_prompt(issue, prompt_opts) do
       {:ok, %{ref: issue.ref, attempt: Keyword.get(prompt_opts, :attempt), prompt: prompt}}
     end
   end
 
-  defp execute_command(["issue", "status", ref | flag_args], config) do
-    with {:ok, {from, to}} <- parse_status_flags(flag_args) do
-      GitHubProject.set_status(config, ref, from, to)
-    end
-  end
-
-  defp execute_command(args, _config) do
-    {:error, :usage, "Invalid command or arguments: #{Enum.join(args, " ")}", %{}}
+  defp execute_command({:issue_status, ref, from, to}, config) do
+    GitHubProject.set_status(config, ref, from, to)
   end
 
   defp parse_issues_list_flags(args) do

@@ -34,6 +34,7 @@ defmodule SymphonyT3.PlanTest do
       description: "Body #{number}",
       url: "https://github.com/Acme/PowerAgent/issues/#{number}",
       state: state,
+      status_updated_at: Keyword.get(opts, :status_updated_at),
       issue_state: Keyword.get(opts, :issue_state, "OPEN"),
       state_reason: nil,
       labels: [],
@@ -43,26 +44,32 @@ defmodule SymphonyT3.PlanTest do
     }
   end
 
-  test "parse_threads normalizes matching refs from explicit issue_ref or title and skips unrelated threads" do
+  test "parse_threads normalizes raw T3 statuses, URL refs, title fallback, and skips unrelated threads" do
     config = build_config()
 
     raw = [
-      %{"thread_id" => "t-1", "status" => "running", "issue_ref" => "acme/poweragent#10"},
-      %{"thread_id" => "t-2", "status" => "idle", "title" => "[acme/poweragent#20] Add feature"},
-      %{"thread_id" => "t-3", "status" => "idle", "issue_ref" => "", "title" => "[other/repo#5] Ignored"},
-      %{"thread_id" => "t-4", "status" => "running", "issue_ref" => "other/repo#9"},
-      %{"thread_id" => "t-5", "status" => "archived", "title" => "General scratch chat"}
+      %{"thread_id" => "t-1", "status" => "queued", "issue_ref" => "acme/poweragent#10"},
+      %{"thread_id" => "t-2", "status" => "completed", "title" => "[acme/poweragent#20] Add feature"},
+      %{"thread_id" => "t-3", "status" => "failed", "issue_ref" => "https://github.com/acme/poweragent/issues/21"},
+      %{"thread_id" => "t-4", "status" => "waiting", "issue_ref" => "other/repo#9", "title" => "[Acme/PowerAgent#22]"},
+      %{"thread_id" => "t-5", "status" => "preparing", "issue_ref" => "ENG-123", "title" => "[Acme/PowerAgent#23]"},
+      %{"thread_id" => "t-6", "status" => "idle", "issue_ref" => "", "title" => "[other/repo#5] Ignored"},
+      %{"thread_id" => "t-7", "status" => "running", "issue_ref" => "other/repo#9"},
+      %{"thread_id" => "t-8", "status" => "archived", "title" => "General scratch chat"}
     ]
 
     assert {:ok, threads} = Plan.parse_threads(raw, config)
 
     assert threads == [
              %{thread_id: "t-1", status: "running", issue_ref: "Acme/PowerAgent#10"},
-             %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#20"}
+             %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#20"},
+             %{thread_id: "t-3", status: "error", issue_ref: "Acme/PowerAgent#21"},
+             %{thread_id: "t-4", status: "idle", issue_ref: "Acme/PowerAgent#22"},
+             %{thread_id: "t-5", status: "running", issue_ref: "Acme/PowerAgent#23"}
            ]
   end
 
-  test "parse_threads rejects invalid JSON structures, duplicate thread_ids, bad statuses, and bad refs" do
+  test "parse_threads rejects invalid JSON structures, duplicate thread_ids, non-string fields, and bad statuses" do
     config = build_config()
 
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads(%{}, config)
@@ -70,15 +77,13 @@ defmodule SymphonyT3.PlanTest do
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"status" => "idle"}], config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"thread_id" => "  ", "status" => "idle"}], config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"thread_id" => "t1", "status" => "paused"}], config)
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"thread_id" => "t1", "status" => 123}], config)
 
     assert {:error, :invalid_threads, _, _} =
              Plan.parse_threads([%{"thread_id" => "t1", "status" => "idle", "issue_ref" => 123}], config)
 
     assert {:error, :invalid_threads, _, _} =
              Plan.parse_threads([%{"thread_id" => "t1", "status" => "idle", "title" => 123}], config)
-
-    assert {:error, :invalid_threads, _, _} =
-             Plan.parse_threads([%{"thread_id" => "t1", "status" => "idle", "issue_ref" => "malformed"}], config)
 
     assert {:error, :invalid_threads, _, %{thread_id: "t1"}} =
              Plan.parse_threads(
@@ -90,8 +95,8 @@ defmodule SymphonyT3.PlanTest do
              )
   end
 
-  test "compute enforces dispatch, concurrency cap, existing thread dedup, and archived thread ignore" do
-    config = build_config(2)
+  test "compute enforces dispatch, concurrency cap, existing thread dedup, and re-dispatch key after archived thread" do
+    config = build_config(3)
 
     issues = [
       issue(30, "Todo", title: "Third"),
@@ -114,20 +119,28 @@ defmodule SymphonyT3.PlanTest do
                title: "[Acme/PowerAgent#10] First",
                url: "https://github.com/Acme/PowerAgent/issues/10",
                status: "Todo",
-               client_request_id: "Acme/PowerAgent#10"
+               client_request_id: "Acme/PowerAgent#10:re:1"
+             },
+             %{
+               action: "dispatch",
+               issue_ref: "Acme/PowerAgent#30",
+               title: "[Acme/PowerAgent#30] Third",
+               url: "https://github.com/Acme/PowerAgent/issues/30",
+               status: "Todo",
+               client_request_id: "Acme/PowerAgent#30"
              }
            ]
 
     assert result.summary == %{
              running: 1,
-             max_concurrent_agents: 2,
-             available_slots_before: 1,
+             max_concurrent_agents: 3,
+             available_slots_before: 2,
              available_slots_after: 0,
-             dispatched: 1,
+             dispatched: 2,
              resumed: 0,
              released: 0,
              reported: 0,
-             skipped_capacity: 2
+             skipped_capacity: 1
            }
   end
 
@@ -190,12 +203,33 @@ defmodule SymphonyT3.PlanTest do
            }
   end
 
-  test "compute uses 'none' fallback in resume client_request_id when updated_at is nil" do
-    config = build_config(1)
-    issues = [issue(1, "Rework", updated_at: nil), issue(2, "Rework", updated_at: "2026-12-09T02:00:00Z")]
-    threads = [%{thread_id: "t-1", status: "idle", issue_ref: "Acme/PowerAgent#1"}]
+  test "compute prefers status_updated_at on resume, reports orphan errors and wedged idle dispatch threads" do
+    config = build_config(2)
+
+    issues = [
+      issue(1, "Rework", updated_at: nil, status_updated_at: nil),
+      issue(2, "Rework", updated_at: "2026-12-09T01:00:00Z", status_updated_at: "2026-12-09T11:30:00Z"),
+      issue(3, "Todo")
+    ]
+
+    threads = [
+      %{thread_id: "t-1", status: "idle", issue_ref: "Acme/PowerAgent#1"},
+      %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#2"},
+      %{thread_id: "t-3-wedged", status: "idle", issue_ref: "Acme/PowerAgent#3"},
+      %{thread_id: "t-orphan", status: "error", issue_ref: "Acme/PowerAgent#999"}
+    ]
 
     result = Plan.compute(issues, threads, config)
+
+    assert [
+             %{
+               action: "report",
+               issue_ref: "Acme/PowerAgent#3",
+               thread_id: "t-3-wedged",
+               reason: "dispatch_thread_idle"
+             },
+             %{action: "report", issue_ref: "Acme/PowerAgent#999", thread_id: "t-orphan", reason: "orphan_thread_error"}
+           ] = Enum.filter(result.actions, &(&1.action == "report"))
 
     assert [
              %{
@@ -203,6 +237,12 @@ defmodule SymphonyT3.PlanTest do
                issue_ref: "Acme/PowerAgent#1",
                thread_id: "t-1",
                client_request_id: "resume:Acme/PowerAgent#1:none"
+             },
+             %{
+               action: "resume",
+               issue_ref: "Acme/PowerAgent#2",
+               thread_id: "t-2",
+               client_request_id: "resume:Acme/PowerAgent#2:2026-12-09T11:30:00Z"
              }
            ] = Enum.filter(result.actions, &(&1.action == "resume"))
   end

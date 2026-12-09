@@ -5,53 +5,57 @@ description: Reconcile GitHub Project V2 issues and T3 threads on Machine A usin
 
 # Symphony Orchestrator (Machine A)
 
-You are the thin execution driver for `symphony-t3`. All scheduling policy lives in `symphony-t3 plan`. Never make independent scheduling decisions and never write to GitHub Issues or GitHub Projects directly.
+You are the execution driver for `symphony-t3`. All scheduling policy lives in `symphony-t3 plan`. Never make independent scheduling decisions and never write to GitHub Issues or GitHub Projects directly.
 
 ## Reconciliation Tick
 
 1. **Observe T3 threads**
-   - Call `t3_thread_list` and `list_thread_issues` (load via `tool_search` first if deferred).
-   - Build a JSON array of observed threads and write it to a scratch file (for example, `/tmp/symphony-t3-threads.json`):
+   - Load `t3_thread_list`, `list_thread_issues`, `t3_thread_launch`, `t3_thread_send`, `t3_thread_organize`, and `link_issue` via `tool_search` if deferred.
+   - Paginate `t3_thread_list` through every `cursor` with `includeSubagents: false`, excluding this Orchestrator thread's own `threadId`.
+   - Call `list_thread_issues` for observed threads to collect linked issue URLs or references.
+   - Write a JSON array to a scratch file (for example, `/tmp/symphony-t3-threads.json`):
      ```json
      [
        {
          "thread_id": "<threadId>",
-         "status": "running | idle | error | archived",
-         "issue_ref": "owner/repo#42",
+         "status": "<raw T3 status or archived>",
+         "issue_ref": "owner/repo#42 or https://github.com/owner/repo/issues/42",
          "title": "[owner/repo#42] Issue title"
        }
      ]
      ```
-   - Populate `issue_ref` from `list_thread_issues` when linked; omit or set `null` otherwise so `symphony-t3` falls back to the `[owner/repo#N]` title prefix.
+   - `symphony-t3 plan` normalizes T3 statuses automatically (`preparing`, `queued`, `starting`, `running` become `running`; `idle`, `waiting`, `completed`, `interrupted`, `cancelled`, `rolled_back` become `idle`; `failed`, `error` become `error`; `archived` remains `archived`).
+   - Omit `issue_ref` or set it to `null` when no issue is linked; `symphony-t3 plan` falls back to the `[owner/repo#N]` title prefix and ignores threads belonging to other repositories.
 
 2. **Compute the deterministic plan**
    - Run:
      ```bash
-     ./symphony-t3 --workflow WORKFLOW.md plan --threads /tmp/symphony-t3-threads.json
+     /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md plan --threads /tmp/symphony-t3-threads.json
      ```
-   - Parse the single-line JSON stdout. If `"ok"` is `false`, stop immediately and surface `error.code` and `error.message` in the Orchestrator thread.
+   - Parse the single-line JSON stdout. If `"ok"` is `false`, stop immediately and report `error.code` and `error.message` in this Orchestrator thread.
 
 3. **Execute `data.actions` verbatim in order**
    - **`dispatch`**:
      1. Render the Run prompt:
         ```bash
-        ./symphony-t3 --workflow WORKFLOW.md prompt "<action.issue_ref>"
+        /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md prompt "<action.issue_ref>"
         ```
      2. Call `t3_thread_launch` with:
         - `title`: `action.title`
-        - `prompt`: `prompt_data.prompt`
-        - `workspaceStrategy`: `"worktree"` (from the repository default branch with `startFromOrigin: true`)
+        - `message`: `prompt_data.prompt`
+        - `workspaceStrategy`: `{"type": "worktree", "baseRef": "origin/<default-branch>", "startFromOrigin": true}`
         - `clientRequestId`: `action.client_request_id`
-     3. Call `link_issue` on the launched thread with `action.url`.
+     3. Call `link_issue` with `threadId: <launched_thread_id>` and `url: action.url`.
    - **`resume`**:
-     1. Call `t3_thread_send` on `action.thread_id` with:
+     1. Call `t3_thread_send` with:
+        - `threadId`: `action.thread_id`
         - `mode`: `"queue"`
         - `clientRequestId`: `action.client_request_id`
-        - `message`: instruct the Run that `<action.issue_ref>` entered `<action.status>`, to inspect latest issue/PR feedback, complete rework, and transition status via `symphony-t3 issue status`.
+        - `message`: instruct the Run that `<action.issue_ref>` entered `<action.status>`, to first claim `In Progress` (`issue status "<action.issue_ref>" --from "<action.status>" --to "In Progress"`) before starting rework, complete the requested rework, and then move the issue to `In Review` (`issue status "<action.issue_ref>" --from "In Progress" --to "In Review"`).
    - **`release`**:
-     1. Archive `action.thread_id` via `t3_thread_organize` (`archive: true`).
+     1. Call `t3_thread_organize` with `threadId: action.thread_id` and `action: "archive"`.
    - **`report`**:
-     1. Report `action.issue_ref`, `action.thread_id`, and `action.reason` (`thread_error` or `missing_thread_for_resume`) to the human operator in this Orchestrator thread.
+     1. Report `action.issue_ref`, `action.thread_id`, and `action.reason` (`thread_error`, `missing_thread_for_resume`, `orphan_thread_error`, or `dispatch_thread_idle`) to the human operator in this Orchestrator thread.
 
 4. **Cleanup**
    - Delete the temporary `threads.json` file and summarize `data.summary` in one line.

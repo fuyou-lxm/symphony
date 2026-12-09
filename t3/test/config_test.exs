@@ -40,7 +40,7 @@ defmodule SymphonyT3.ConfigTest do
     assert :error = Config.state_role(config, nil)
   end
 
-  test "parses explicit optional fields and flat state keys under t3" do
+  test "parses explicit optional fields under t3" do
     front_matter = %{
       "t3" => %{
         "repository" => "org/repo",
@@ -50,11 +50,13 @@ defmodule SymphonyT3.ConfigTest do
         "endpoint" => " http://127.0.0.1:4000/graphql ",
         "token_env" => " CUSTOM_GH_TOKEN ",
         "max_concurrent_agents" => 4,
-        "dispatch" => ["Todo"],
-        "in_progress" => ["Working"],
-        "resume" => [],
-        "hold" => [],
-        "terminal" => ["Done"]
+        "states" => %{
+          "dispatch" => ["Todo"],
+          "in_progress" => ["Working"],
+          "resume" => [],
+          "hold" => [],
+          "terminal" => ["Done"]
+        }
       }
     }
 
@@ -89,8 +91,18 @@ defmodule SymphonyT3.ConfigTest do
     assert {:error, :invalid_config, _, %{field: "t3.status_field_id"}} =
              Config.from_workflow(valid_front_matter(%{"status_field_id" => "  "}))
 
-    assert {:error, :invalid_config, _, %{field: "t3.endpoint"}} =
-             Config.from_workflow(valid_front_matter(%{"endpoint" => ""}))
+    for bad_endpoint <- ["", "notaurl", "ftp://example.com/graphql", "https:///graphql"] do
+      assert {:error, :invalid_config, _, %{field: "t3.endpoint"}} =
+               Config.from_workflow(valid_front_matter(%{"endpoint" => bad_endpoint}))
+    end
+
+    assert {:error, :invalid_config, _, %{field: "t3", unknown_keys: ["typo_key"]}} =
+             Config.from_workflow(valid_front_matter(%{"typo_key" => true}))
+
+    assert {:error, :invalid_config, _, %{field: "t3.states", unknown_keys: ["dispatch_states"]}} =
+             Config.from_workflow(
+               valid_front_matter(%{"states" => %{"dispatch" => ["Todo"], "dispatch_states" => ["Todo"]}})
+             )
 
     assert {:error, :invalid_config, _, %{field: "t3.token_env"}} =
              Config.from_workflow(valid_front_matter(%{"token_env" => ""}))

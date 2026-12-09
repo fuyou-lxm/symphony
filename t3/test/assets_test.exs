@@ -6,11 +6,20 @@ defmodule SymphonyT3.AssetsTest do
 
   test "shipped orchestrator skill and WORKFLOW.poweragent.md parse and render cleanly" do
     skill_path = Path.expand("../priv/agent/skills/symphony-orchestrator/SKILL.md", __DIR__)
-    assert File.regular?(skill_path)
+    assert {:ok, %{config: skill_meta, prompt_template: skill_body}} = Core.load_workflow(skill_path)
+    assert skill_meta["name"] == "symphony-orchestrator"
+    assert is_binary(skill_meta["description"]) and skill_meta["description"] != ""
+    assert String.contains?(skill_body, "includeSubagents: false")
+    assert String.contains?(skill_body, "`message`")
+    assert String.contains?(skill_body, ~s({"type": "worktree"))
+    assert String.contains?(skill_body, "`threadId`")
+    assert String.contains?(skill_body, ~s(`action: "archive"`))
+    assert String.contains?(skill_body, "--to \"In Progress\"")
 
     template_path = Path.expand("../priv/agent/templates/WORKFLOW.poweragent.md", __DIR__)
     assert {:ok, %{config: front_matter}} = Core.load_workflow(template_path)
     assert {:ok, config} = Config.from_workflow(front_matter)
+    assert config.repository == "fuyou-lxm/PowerAgent"
     assert config.max_concurrent_agents == 3
     assert config.states.dispatch == ["Todo"]
     assert config.states.in_progress == ["In Progress"]
@@ -21,12 +30,12 @@ defmodule SymphonyT3.AssetsTest do
     issue = %{
       id: "I_9",
       number: 9,
-      ref: "PowerAgentOrg/PowerAgent#9",
-      identifier: "PowerAgentOrg/PowerAgent#9",
+      ref: "fuyou-lxm/PowerAgent#9",
+      identifier: "fuyou-lxm/PowerAgent#9",
       title: "Add V3 planner",
       description: "Implement deterministic plan",
       state: "Todo",
-      url: "https://github.com/PowerAgentOrg/PowerAgent/issues/9",
+      url: "https://github.com/fuyou-lxm/PowerAgent/issues/9",
       labels: ["feature"],
       project_item_id: "PVTI_9",
       issue_state: "OPEN",
@@ -37,7 +46,7 @@ defmodule SymphonyT3.AssetsTest do
 
     assert {:ok, rendered} = Core.render_prompt(issue, attempt: 2)
     assert String.contains?(rendered, ".agents/skills/lead/SKILL.md")
-    assert String.contains?(rendered, "https://github.com/PowerAgentOrg/PowerAgent/issues/9")
+    assert String.contains?(rendered, "https://github.com/fuyou-lxm/PowerAgent/issues/9")
     assert String.contains?(rendered, "symphony-t3")
   end
 end

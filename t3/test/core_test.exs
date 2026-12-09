@@ -30,14 +30,9 @@ defmodule SymphonyT3.CoreTest do
 
   defp start_fake_server(responder) do
     {:ok, _} = Application.ensure_all_started(:bandit)
-    {:ok, agent} = Agent.start_link(fn -> %{requests: [], responder: responder} end)
+    agent = start_supervised!({Agent, fn -> %{requests: [], responder: responder} end})
     {:ok, server} = Bandit.start_link(plug: {FakeGraphQLPlug, agent}, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
-
-    on_exit(fn ->
-      if Process.alive?(agent), do: Agent.stop(agent)
-    end)
-
     {"http://127.0.0.1:#{port}/graphql", agent}
   end
 
@@ -122,7 +117,10 @@ defmodule SymphonyT3.CoreTest do
 
     missing_path = Path.join(dir, "MISSING.md")
     assert {:error, {:missing_workflow_file, ^missing_path, :enoent}} = Core.load_workflow(missing_path)
-    assert {:error, {:missing_workflow_file, ^missing_path, :enoent}} = Core.render_prompt(sample_issue)
+    assert {:error, {:prompt_render_error, _}} = Core.render_prompt(sample_issue)
+
+    File.rm!(broken_path)
+    assert {:error, {:missing_workflow_file, ^broken_path, :enoent}} = Core.render_prompt(sample_issue)
   end
 
   test "graphql sends auth headers and handles json, binary bodies, errors, status codes, SSL_CERT_FILE, and transport failures" do
@@ -165,7 +163,7 @@ defmodule SymphonyT3.CoreTest do
     assert captured.headers["authorization"] == "Bearer tok-123"
     assert captured.headers["user-agent"] == "symphony-t3"
 
-    System.put_env("SSL_CERT_FILE", "/tmp/custom-ca.pem")
+    System.put_env("SSL_CERT_FILE", "   ")
     assert {:ok, %{"plain" => true}} = Core.graphql(endpoint, "tok-123", "query Q { plain }", %{"mode" => "text_json"})
     assert {:error, :invalid_graphql_response} = Core.graphql(endpoint, "tok-123", "query Q", %{"mode" => "text_bad"})
     assert {:error, :invalid_graphql_response} = Core.graphql(endpoint, "tok-123", "query Q", %{"mode" => "json_list"})
@@ -178,5 +176,12 @@ defmodule SymphonyT3.CoreTest do
 
     assert {:error, {:transport_error, _}} =
              Core.graphql("http://127.0.0.1:1/graphql", "tok-123", "query Q", %{})
+
+    System.put_env("SSL_CERT_FILE", " /nonexistent/symphony-t3-ca.pem ")
+
+    assert {:error, {:transport_error, _}} =
+             Core.graphql("https://127.0.0.1:1/graphql", "tok-123", "query Q", %{})
+
+    assert {:error, {:transport_error, _}} = Core.graphql("notaurl", "tok-123", "query Q", %{})
   end
 end

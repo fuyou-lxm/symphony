@@ -19,9 +19,9 @@ const OPTIONS = [
 ];
 
 const issuesState = new Map([
-  [1, { id: 'I_1', number: 1, title: 'Ship planner', body: 'Build V3', issueState: 'OPEN', status: 'Todo', itemId: 'PVTI_1' }],
-  [2, { id: 'I_2', number: 2, title: 'Rework PR', body: 'Fix review', issueState: 'OPEN', status: 'Rework', itemId: 'PVTI_2' }],
-  [3, { id: 'I_3', number: 3, title: 'Closed item', body: 'Already closed', issueState: 'CLOSED', status: 'Done', itemId: 'PVTI_3' }],
+  [1, { id: 'I_1', number: 1, title: 'Ship planner', body: 'Build V3', issueState: 'OPEN', status: 'Todo', statusUpdatedAt: '2026-12-09T04:00:00Z', itemId: 'PVTI_1' }],
+  [2, { id: 'I_2', number: 2, title: 'Rework PR', body: 'Fix review', issueState: 'OPEN', status: 'Rework', statusUpdatedAt: '2026-12-09T05:00:00Z', itemId: 'PVTI_2' }],
+  [3, { id: 'I_3', number: 3, title: 'Closed item', body: 'Already closed', issueState: 'CLOSED', status: 'Done', statusUpdatedAt: '2026-12-09T06:00:00Z', itemId: 'PVTI_3' }],
 ]);
 
 let skipMutationPersist = false;
@@ -72,12 +72,14 @@ const server = createServer((req, res) => {
       };
     } else if (query.includes('T3ProjectItems')) {
       const nodes = [
-        { id: 'PVTI_draft', fieldValueByName: { name: 'Todo', optionId: 'opt-todo' }, content: { __typename: 'DraftIssue' } },
+        { id: 'PVTI_draft', fieldValueByName: { name: 'Todo', optionId: 'opt-todo', updatedAt: '2026-12-09T01:00:00Z', field: { id: FIELD_ID } }, content: { __typename: 'DraftIssue' } },
         ...Array.from(issuesState.values()).map((entry) => ({
           id: entry.itemId,
           fieldValueByName: {
             name: entry.status,
             optionId: OPTIONS.find((o) => o.name === entry.status)?.id ?? null,
+            updatedAt: entry.statusUpdatedAt,
+            field: { id: FIELD_ID },
           },
           content: toIssueNode(entry),
         })),
@@ -98,8 +100,8 @@ const server = createServer((req, res) => {
         node.projectItems = {
           pageInfo: { hasNextPage: false, endCursor: null },
           nodes: [
-            { id: 'PVTI_99a', project: { id: PROJECT_ID }, fieldValueByName: { name: 'Todo', optionId: 'opt-todo' } },
-            { id: 'PVTI_99b', project: { id: PROJECT_ID }, fieldValueByName: { name: 'Todo', optionId: 'opt-todo' } },
+            { id: 'PVTI_99a', project: { id: PROJECT_ID }, fieldValueByName: { name: 'Todo', optionId: 'opt-todo', updatedAt: '2026-12-09T01:00:00Z', field: { id: FIELD_ID } } },
+            { id: 'PVTI_99b', project: { id: PROJECT_ID }, fieldValueByName: { name: 'Todo', optionId: 'opt-todo', updatedAt: '2026-12-09T01:00:00Z', field: { id: FIELD_ID } } },
           ],
         };
         payload = { data: { repository: { issue: node } } };
@@ -116,6 +118,8 @@ const server = createServer((req, res) => {
               fieldValueByName: {
                 name: entry.status,
                 optionId: OPTIONS.find((o) => o.name === entry.status)?.id ?? null,
+                updatedAt: entry.statusUpdatedAt,
+                field: { id: FIELD_ID },
               },
             },
           ],
@@ -197,11 +201,11 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
     return { code, body: JSON.parse(trimmed), stderr };
   }
 
-  const help = await runCli(['--help']);
+  const help = await runCli(['-h']);
   assert.equal(help.code, 0);
   assert.equal(help.body.ok, true);
 
-  const doctor = await runCli(['--workflow', workflowPath, 'doctor']);
+  const doctor = await runCli([`--workflow=${workflowPath}`, 'doctor']);
   assert.equal(doctor.code, 0);
   assert.equal(doctor.body.ok, true);
   assert.deepEqual(doctor.body.data.runtime, {
@@ -229,8 +233,8 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
   await writeFile(
     threadsPath,
     JSON.stringify([
-      { thread_id: 'thread-2', status: 'idle', title: '[Acme/PowerAgent#2] Rework PR' },
-      { thread_id: 'thread-3', status: 'idle', issue_ref: 'Acme/PowerAgent#3' },
+      { thread_id: 'thread-2', status: 'completed', title: '[Acme/PowerAgent#2] Rework PR' },
+      { thread_id: 'thread-3', status: 'idle', issue_ref: 'https://github.com/Acme/PowerAgent/issues/3' },
     ])
   );
 
@@ -240,6 +244,7 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
     plan1.body.data.actions.map((a) => `${a.action}:${a.issue_ref}`),
     ['release:Acme/PowerAgent#3', 'resume:Acme/PowerAgent#2', 'dispatch:Acme/PowerAgent#1']
   );
+  assert.equal(plan1.body.data.actions[1].client_request_id, 'resume:Acme/PowerAgent#2:2026-12-09T05:00:00Z');
 
   const prompt1 = await runCli(['--workflow', workflowPath, 'prompt', 'Acme/PowerAgent#1']);
   assert.equal(prompt1.code, 0);
@@ -283,7 +288,7 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
   await writeFile(
     threadsPath,
     JSON.stringify([
-      { thread_id: 'thread-1', status: 'running', title: '[Acme/PowerAgent#1] Ship planner' },
+      { thread_id: 'thread-1', status: 'queued', title: '[Acme/PowerAgent#1] Ship planner' },
       { thread_id: 'thread-2', status: 'running', issue_ref: 'Acme/PowerAgent#2' },
       { thread_id: 'thread-3', status: 'archived', issue_ref: 'Acme/PowerAgent#3' },
     ])
