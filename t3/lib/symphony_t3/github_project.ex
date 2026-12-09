@@ -1,0 +1,614 @@
+defmodule SymphonyT3.GitHubProject do
+  @moduledoc """
+  GitHub Issues and Projects V2 GraphQL adapter with read-before-write
+  and read-after-write status verification.
+  """
+
+  alias SymphonyT3.Config
+  alias SymphonyT3.Core
+  alias SymphonyT3.IssueRef
+
+  @project_fields_query """
+  query T3ProjectFields($projectId: ID!, $after: String) {
+    node(id: $projectId) {
+      __typename
+      ... on ProjectV2 {
+        id
+        title
+        fields(first: 100, after: $after) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            __typename
+            ... on ProjectV2SingleSelectField {
+              id
+              name
+              options {
+                id
+                name
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  """
+
+  @project_items_query """
+  query T3ProjectItems($projectId: ID!, $statusFieldName: String!, $after: String) {
+    node(id: $projectId) {
+      __typename
+      ... on ProjectV2 {
+        id
+        items(first: 100, after: $after) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            id
+            fieldValueByName(name: $statusFieldName) {
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                optionId
+              }
+            }
+            content {
+              __typename
+              ... on Issue {
+                id
+                number
+                title
+                body
+                url
+                state
+                stateReason
+                createdAt
+                updatedAt
+                repository {
+                  nameWithOwner
+                }
+                labels(first: 100) {
+                  pageInfo {
+                    hasNextPage
+                  }
+                  nodes {
+                    name
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  """
+
+  @get_issue_query """
+  query T3GetIssue($owner: String!, $name: String!, $number: Int!, $statusFieldName: String!, $after: String) {
+    repository(owner: $owner, name: $name) {
+      issue(number: $number) {
+        id
+        number
+        title
+        body
+        url
+        state
+        stateReason
+        createdAt
+        updatedAt
+        repository {
+          nameWithOwner
+        }
+        labels(first: 100) {
+          pageInfo {
+            hasNextPage
+          }
+          nodes {
+            name
+          }
+        }
+        projectItems(first: 100, after: $after) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            id
+            project {
+              id
+            }
+            fieldValueByName(name: $statusFieldName) {
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                optionId
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  """
+
+  @update_status_mutation """
+  mutation T3UpdateStatus($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+    updateProjectV2ItemFieldValue(
+      input: {
+        projectId: $projectId
+        itemId: $itemId
+        fieldId: $fieldId
+        value: { singleSelectOptionId: $optionId }
+      }
+    ) {
+      projectV2Item {
+        id
+      }
+    }
+  }
+  """
+
+  @type error_tuple :: {:error, atom(), String.t(), map()}
+
+  @spec doctor(Config.t()) :: {:ok, map()} | error_tuple()
+  def doctor(%Config{} = config) do
+    with {:ok, token} <- fetch_token(config),
+         {:ok, project} <- fetch_project_fields(config, token, nil, []),
+         {:ok, field} <- select_status_field(project.fields, config),
+         {:ok, options} <- verify_all_options(field, config) do
+      {:ok,
+       %{
+         project_id: project.id,
+         project_title: project.title,
+         status_field_id: field["id"],
+         status_field_name: field["name"],
+         options: options,
+         runtime: Core.runtime_status()
+       }}
+    end
+  end
+
+  @spec list_issues(Config.t(), keyword()) :: {:ok, [map()]} | error_tuple()
+  def list_issues(%Config{} = config, opts \\ []) when is_list(opts) do
+    open_only = Keyword.get(opts, :open_only, true)
+    statuses = Keyword.get(opts, :statuses)
+
+    with {:ok, token} <- fetch_token(config),
+         {:ok, items} <- fetch_project_items(config, token, nil, []),
+         {:ok, issues} <- normalize_project_items(items, config) do
+      {:ok, filter_and_sort_issues(issues, open_only, statuses)}
+    end
+  end
+
+  @spec get_issue(Config.t(), String.t()) :: {:ok, map()} | error_tuple()
+  def get_issue(%Config{} = config, raw_ref) when is_binary(raw_ref) do
+    with {:ok, parsed} <- parse_issue_ref(raw_ref, config),
+         {:ok, token} <- fetch_token(config) do
+      fetch_single_project_issue(config, token, parsed)
+    end
+  end
+
+  @spec set_status(Config.t(), String.t(), String.t(), String.t()) :: {:ok, map()} | error_tuple()
+  def set_status(%Config{} = config, raw_ref, from, to)
+      when is_binary(raw_ref) and is_binary(from) and is_binary(to) do
+    with {:ok, canonical_from, canonical_to} <- validate_transition_states(config, from, to),
+         {:ok, parsed} <- parse_issue_ref(raw_ref, config),
+         {:ok, token} <- fetch_token(config),
+         {:ok, issue} <- fetch_single_project_issue(config, token, parsed),
+         :ok <- ensure_issue_open(issue) do
+      apply_or_skip_transition(config, token, parsed, issue, canonical_from, canonical_to)
+    end
+  end
+
+  defp fetch_single_project_issue(config, token, parsed) do
+    with {:ok, {issue_node, project_items}} <- fetch_issue_with_items(config, token, parsed, nil, []),
+         :ok <- check_labels_complete(issue_node) do
+      match_single_project_item(config, issue_node, project_items)
+    end
+  end
+
+  defp fetch_token(config) do
+    case Config.resolve_token(config) do
+      {:ok, token} ->
+        {:ok, token}
+
+      {:error, :missing_token} ->
+        {:error, :invalid_config, "Missing GitHub token in environment",
+         %{token_env: config.token_env || "GITHUB_TOKEN"}}
+    end
+  end
+
+  defp parse_issue_ref(raw_ref, config) do
+    case IssueRef.parse(raw_ref, config) do
+      {:ok, parsed} ->
+        {:ok, parsed}
+
+      {:error, :usage} ->
+        {:error, :usage, "Invalid issue reference #{inspect(raw_ref)}; expected owner/repo#number", %{ref: raw_ref}}
+
+      {:error, :not_found} ->
+        {:error, :not_found, "Issue #{raw_ref} does not belong to #{config.repository}",
+         %{ref: raw_ref, repository: config.repository}}
+    end
+  end
+
+  defp run_graphql(config, token, query, variables) do
+    case Core.graphql(config.endpoint, token, query, variables) do
+      {:ok, data} ->
+        {:ok, data}
+
+      {:error, {:graphql_errors, errors}} ->
+        classify_graphql_errors(errors)
+
+      {:error, {:http_status, status}} ->
+        {:error, :tracker_error, "GitHub GraphQL returned HTTP #{status}", %{status: status}}
+
+      {:error, reason} ->
+        {:error, :tracker_error, "GitHub GraphQL request failed", %{reason: inspect(reason)}}
+    end
+  end
+
+  defp classify_graphql_errors(errors) do
+    message = graphql_error_message(errors)
+
+    if Enum.all?(errors, &(is_map(&1) and Map.get(&1, "type") == "NOT_FOUND")) do
+      {:error, :not_found, message, %{}}
+    else
+      {:error, :tracker_error, message, %{}}
+    end
+  end
+
+  defp graphql_error_message(errors) do
+    errors
+    |> Enum.map_join("; ", fn
+      %{"message" => msg} when is_binary(msg) -> msg
+      other -> inspect(other)
+    end)
+  end
+
+  defp fetch_project_fields(config, token, cursor, acc) do
+    vars = %{projectId: config.project_id, after: cursor}
+
+    with {:ok, data} <- run_graphql(config, token, @project_fields_query, vars) do
+      extract_project_fields_page(config, token, data, acc)
+    end
+  end
+
+  defp extract_project_fields_page(config, token, data, acc) do
+    case Map.get(data, "node") do
+      %{"__typename" => "ProjectV2", "id" => id, "title" => title, "fields" => %{"nodes" => nodes, "pageInfo" => page}} ->
+        single_selects =
+          Enum.filter(List.wrap(nodes), &(is_map(&1) and &1["__typename"] == "ProjectV2SingleSelectField"))
+
+        next_acc = acc ++ single_selects
+
+        case next_cursor(page) do
+          :done -> {:ok, %{id: id, title: title, fields: next_acc}}
+          {:next, next} -> fetch_project_fields(config, token, next, next_acc)
+          :invalid_cursor -> pagination_cursor_error()
+        end
+
+      _ ->
+        {:error, :not_found, "GitHub Project #{config.project_id} was not found", %{project_id: config.project_id}}
+    end
+  end
+
+  defp select_status_field(fields, config) do
+    found =
+      if is_binary(config.status_field_id) do
+        Enum.find(fields, &(&1["id"] == config.status_field_id))
+      else
+        Enum.find(fields, &same_name?(&1["name"], config.status_field))
+      end
+
+    case found do
+      nil ->
+        {:error, :ambiguous_binding, "Configured status field was not found on GitHub Project",
+         %{project_id: config.project_id, status_field: config.status_field, status_field_id: config.status_field_id}}
+
+      field ->
+        {:ok, field}
+    end
+  end
+
+  defp verify_all_options(field, config) do
+    options = List.wrap(Map.get(field, "options"))
+    configured = all_configured_states(config)
+    missing = Enum.reject(configured, fn state -> Enum.any?(options, &same_name?(&1["name"], state)) end)
+
+    if missing == [] do
+      {:ok, Enum.map(options, &%{id: &1["id"], name: &1["name"]})}
+    else
+      {:error, :ambiguous_binding,
+       "GitHub Project status field is missing configured options: #{Enum.join(missing, ", ")}",
+       %{missing_states: missing, status_field: field["name"]}}
+    end
+  end
+
+  defp all_configured_states(%Config{states: states}) do
+    [:dispatch, :in_progress, :resume, :hold, :terminal]
+    |> Enum.flat_map(&Map.fetch!(states, &1))
+  end
+
+  defp fetch_project_items(config, token, cursor, acc) do
+    vars = %{projectId: config.project_id, statusFieldName: config.status_field, after: cursor}
+
+    with {:ok, data} <- run_graphql(config, token, @project_items_query, vars) do
+      extract_project_items_page(config, token, data, acc)
+    end
+  end
+
+  defp extract_project_items_page(config, token, data, acc) do
+    case Map.get(data, "node") do
+      %{"__typename" => "ProjectV2", "items" => %{"nodes" => nodes, "pageInfo" => page}} ->
+        next_acc = acc ++ Enum.filter(List.wrap(nodes), &is_map/1)
+
+        case next_cursor(page) do
+          :done -> {:ok, next_acc}
+          {:next, next} -> fetch_project_items(config, token, next, next_acc)
+          :invalid_cursor -> pagination_cursor_error()
+        end
+
+      _ ->
+        {:error, :not_found, "GitHub Project #{config.project_id} was not found", %{project_id: config.project_id}}
+    end
+  end
+
+  defp normalize_project_items(items, config) do
+    items
+    |> Enum.reduce_while({:ok, []}, fn item, {:ok, acc} ->
+      case maybe_normalize_item(item, config) do
+        {:ok, nil} -> {:cont, {:ok, acc}}
+        {:ok, issue} -> {:cont, {:ok, [issue | acc]}}
+        {:error, _, _, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp maybe_normalize_item(item, config) do
+    content = Map.get(item, "content")
+
+    if repo_issue?(content, config) do
+      with :ok <- check_labels_complete(content) do
+        {:ok, build_normalized_issue(config, content, item)}
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp repo_issue?(%{"__typename" => "Issue"} = content, config) do
+    repo_name = get_in(content, ["repository", "nameWithOwner"])
+    same_name?(repo_name, config.repository)
+  end
+
+  defp repo_issue?(_, _config), do: false
+
+  defp check_labels_complete(issue_node) do
+    if get_in(issue_node, ["labels", "pageInfo", "hasNextPage"]) == true do
+      {:error, :tracker_error, "Issue labels exceeded single-page GraphQL limit", %{number: issue_node["number"]}}
+    else
+      :ok
+    end
+  end
+
+  defp build_normalized_issue(config, issue_node, project_item) do
+    number = issue_node["number"]
+    ref = "#{config.owner}/#{config.repo}##{number}"
+    status_name = extract_status_name(project_item)
+
+    labels =
+      issue_node
+      |> get_in(["labels", "nodes"])
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+      |> Enum.map(& &1["name"])
+
+    %{
+      id: issue_node["id"],
+      number: number,
+      ref: ref,
+      identifier: ref,
+      title: issue_node["title"] || "",
+      description: issue_node["body"],
+      url: issue_node["url"],
+      state: status_name,
+      issue_state: issue_node["state"],
+      state_reason: issue_node["stateReason"],
+      labels: labels,
+      project_item_id: project_item["id"],
+      created_at: issue_node["createdAt"],
+      updated_at: issue_node["updatedAt"]
+    }
+  end
+
+  defp extract_status_name(project_item) do
+    case Map.get(project_item, "fieldValueByName") do
+      %{"name" => name} when is_binary(name) -> name
+      _ -> nil
+    end
+  end
+
+  defp filter_and_sort_issues(issues, open_only, statuses) do
+    issues
+    |> Enum.filter(fn issue -> not open_only or issue.issue_state == "OPEN" end)
+    |> filter_by_statuses(statuses)
+    |> Enum.sort_by(& &1.number)
+  end
+
+  defp filter_by_statuses(issues, nil), do: issues
+
+  defp filter_by_statuses(issues, statuses) when is_list(statuses) do
+    allowed = MapSet.new(statuses, &normalize_name/1)
+
+    Enum.filter(issues, fn issue ->
+      is_binary(issue.state) and MapSet.member?(allowed, normalize_name(issue.state))
+    end)
+  end
+
+  defp fetch_issue_with_items(config, token, parsed, cursor, acc) do
+    vars = %{
+      owner: config.owner,
+      name: config.repo,
+      number: parsed.number,
+      statusFieldName: config.status_field,
+      after: cursor
+    }
+
+    with {:ok, data} <- run_graphql(config, token, @get_issue_query, vars) do
+      extract_issue_items_page(config, token, parsed, data, acc)
+    end
+  end
+
+  defp extract_issue_items_page(config, token, parsed, data, acc) do
+    case get_in(data, ["repository", "issue"]) do
+      %{"projectItems" => %{"nodes" => nodes, "pageInfo" => page}} = issue_node ->
+        next_acc = acc ++ Enum.filter(List.wrap(nodes), &is_map/1)
+
+        case next_cursor(page) do
+          :done -> {:ok, {issue_node, next_acc}}
+          {:next, next} -> fetch_issue_with_items(config, token, parsed, next, next_acc)
+          :invalid_cursor -> pagination_cursor_error()
+        end
+
+      _ ->
+        {:error, :not_found, "Issue #{parsed.ref} was not found", %{ref: parsed.ref}}
+    end
+  end
+
+  defp match_single_project_item(config, issue_node, project_items) do
+    matches = Enum.filter(project_items, &(get_in(&1, ["project", "id"]) == config.project_id))
+
+    case matches do
+      [item] ->
+        {:ok, build_normalized_issue(config, issue_node, item)}
+
+      [] ->
+        ref = "#{config.owner}/#{config.repo}##{issue_node["number"]}"
+
+        {:error, :not_found, "Issue #{ref} is not attached to GitHub Project #{config.project_id}",
+         %{ref: ref, project_id: config.project_id}}
+
+      many ->
+        ref = "#{config.owner}/#{config.repo}##{issue_node["number"]}"
+
+        {:error, :ambiguous_binding, "Issue #{ref} matched multiple items in GitHub Project #{config.project_id}",
+         %{ref: ref, project_id: config.project_id, count: length(many)}}
+    end
+  end
+
+  defp validate_transition_states(config, from, to) do
+    with {:ok, {_from_role, canonical_from}} <- Config.state_role(config, from),
+         {:ok, {_to_role, canonical_to}} <- Config.state_role(config, to) do
+      {:ok, canonical_from, canonical_to}
+    else
+      :error ->
+        {:error, :transition_not_allowed, "Transition #{inspect(from)} -> #{inspect(to)} uses an unconfigured state",
+         %{from: from, to: to}}
+    end
+  end
+
+  defp ensure_issue_open(%{issue_state: "OPEN"}), do: :ok
+
+  defp ensure_issue_open(issue) do
+    {:error, :issue_closed, "Issue #{issue.ref} is #{issue.issue_state} and cannot change status",
+     %{ref: issue.ref, issue_state: issue.issue_state}}
+  end
+
+  defp apply_or_skip_transition(config, token, parsed, issue, canonical_from, canonical_to) do
+    cond do
+      same_name?(issue.state, canonical_to) ->
+        {:ok, %{ref: issue.ref, from: canonical_from, to: canonical_to, status: issue.state, changed: false}}
+
+      not same_name?(issue.state, canonical_from) ->
+        {:error, :state_conflict, "Issue #{issue.ref} status is #{inspect(issue.state)}, expected #{canonical_from}",
+         %{ref: issue.ref, current: issue.state, expected_from: canonical_from, to: canonical_to}}
+
+      true ->
+        mutate_and_verify_status(config, token, parsed, issue, canonical_from, canonical_to)
+    end
+  end
+
+  defp mutate_and_verify_status(config, token, parsed, issue, canonical_from, canonical_to) do
+    with {:ok, {field_id, option_id}} <- resolve_field_and_option(config, token, canonical_to),
+         :ok <- execute_status_mutation(config, token, issue.project_item_id, field_id, option_id),
+         {:ok, readback} <- fetch_single_project_issue(config, token, parsed) do
+      verify_readback(issue.ref, canonical_from, canonical_to, readback.state)
+    end
+  end
+
+  defp verify_readback(ref, canonical_from, canonical_to, readback_state) do
+    if same_name?(readback_state, canonical_to) do
+      {:ok, %{ref: ref, from: canonical_from, to: canonical_to, status: readback_state, changed: true}}
+    else
+      {:error, :readback_mismatch, "Readback status #{inspect(readback_state)} did not match #{canonical_to}",
+       %{ref: ref, expected: canonical_to, actual: readback_state}}
+    end
+  end
+
+  defp resolve_field_and_option(config, token, canonical_to) do
+    with {:ok, project} <- fetch_project_fields(config, token, nil, []),
+         {:ok, field} <- select_status_field(project.fields, config),
+         {:ok, option} <- select_field_option(field, canonical_to) do
+      {:ok, {field["id"], option["id"]}}
+    end
+  end
+
+  defp select_field_option(field, canonical_to) do
+    options = List.wrap(Map.get(field, "options"))
+
+    case Enum.find(options, &same_name?(&1["name"], canonical_to)) do
+      nil ->
+        {:error, :ambiguous_binding, "Option #{inspect(canonical_to)} was not found on status field #{field["name"]}",
+         %{status_field: field["name"], option: canonical_to}}
+
+      option ->
+        {:ok, option}
+    end
+  end
+
+  defp execute_status_mutation(config, token, item_id, field_id, option_id) do
+    vars = %{
+      projectId: config.project_id,
+      itemId: item_id,
+      fieldId: field_id,
+      optionId: option_id
+    }
+
+    with {:ok, data} <- run_graphql(config, token, @update_status_mutation, vars) do
+      case get_in(data, ["updateProjectV2ItemFieldValue", "projectV2Item", "id"]) do
+        updated_id when is_binary(updated_id) ->
+          :ok
+
+        _ ->
+          {:error, :tracker_error, "GitHub status update mutation returned no project item", %{item_id: item_id}}
+      end
+    end
+  end
+
+  defp next_cursor(%{"hasNextPage" => true, "endCursor" => cursor}) when is_binary(cursor) and cursor != "" do
+    {:next, cursor}
+  end
+
+  defp next_cursor(%{"hasNextPage" => true}), do: :invalid_cursor
+  defp next_cursor(_), do: :done
+
+  defp pagination_cursor_error do
+    {:error, :tracker_error, "GitHub GraphQL returned hasNextPage without a valid endCursor", %{}}
+  end
+
+  defp same_name?(left, right) when is_binary(left) and is_binary(right) do
+    normalize_name(left) == normalize_name(right)
+  end
+
+  defp same_name?(_, _), do: false
+
+  defp normalize_name(value) do
+    trimmed = String.trim(value)
+    String.downcase(trimmed)
+  end
+end

@@ -1,0 +1,369 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const TOKEN = 'ghp-smoke-secret-token';
+const PROJECT_ID = 'PVT_smoke_1';
+const FIELD_ID = 'PVTSSF_status_1';
+
+const OPTIONS = [
+  { id: 'opt-todo', name: 'Todo' },
+  { id: 'opt-progress', name: 'In Progress' },
+  { id: 'opt-rework', name: 'Rework' },
+  { id: 'opt-review', name: 'In Review' },
+  { id: 'opt-test', name: 'Test' },
+  { id: 'opt-done', name: 'Done' },
+];
+
+const issuesState = new Map([
+  [1, { id: 'I_1', number: 1, title: 'Ship planner', body: 'Build V3', issueState: 'OPEN', status: 'Todo', itemId: 'PVTI_1' }],
+  [2, { id: 'I_2', number: 2, title: 'Rework PR', body: 'Fix review', issueState: 'OPEN', status: 'Rework', itemId: 'PVTI_2' }],
+  [3, { id: 'I_3', number: 3, title: 'Closed item', body: 'Already closed', issueState: 'CLOSED', status: 'Done', itemId: 'PVTI_3' }],
+]);
+
+let skipMutationPersist = false;
+let mutationsCount = 0;
+
+function toIssueNode(entry, repo = 'Acme/PowerAgent') {
+  return {
+    __typename: 'Issue',
+    id: entry.id,
+    number: entry.number,
+    title: entry.title,
+    body: entry.body,
+    url: `https://github.com/${repo}/issues/${entry.number}`,
+    state: entry.issueState,
+    stateReason: entry.issueState === 'CLOSED' ? 'COMPLETED' : null,
+    createdAt: '2026-12-09T01:00:00Z',
+    updatedAt: '2026-12-09T02:00:00Z',
+    repository: { nameWithOwner: repo },
+    labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'v3' }] },
+  };
+}
+
+const server = createServer((req, res) => {
+  let raw = '';
+  req.on('data', (chunk) => {
+    raw += chunk;
+  });
+  req.on('end', () => {
+    assert.equal(req.headers.authorization, `Bearer ${TOKEN}`);
+    assert.equal(req.headers['user-agent'], 'symphony-t3');
+
+    const { query, variables } = JSON.parse(raw);
+    let payload;
+
+    if (query.includes('T3ProjectFields')) {
+      payload = {
+        data: {
+          node: {
+            __typename: 'ProjectV2',
+            id: PROJECT_ID,
+            title: 'PowerAgent V3',
+            fields: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [{ __typename: 'ProjectV2SingleSelectField', id: FIELD_ID, name: 'Status', options: OPTIONS }],
+            },
+          },
+        },
+      };
+    } else if (query.includes('T3ProjectItems')) {
+      const nodes = [
+        { id: 'PVTI_draft', fieldValueByName: { name: 'Todo', optionId: 'opt-todo' }, content: { __typename: 'DraftIssue' } },
+        ...Array.from(issuesState.values()).map((entry) => ({
+          id: entry.itemId,
+          fieldValueByName: {
+            name: entry.status,
+            optionId: OPTIONS.find((o) => o.name === entry.status)?.id ?? null,
+          },
+          content: toIssueNode(entry),
+        })),
+      ];
+      payload = {
+        data: {
+          node: {
+            __typename: 'ProjectV2',
+            id: PROJECT_ID,
+            items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes },
+          },
+        },
+      };
+    } else if (query.includes('T3GetIssue')) {
+      const entry = issuesState.get(variables.number);
+      if (variables.number === 99) {
+        const node = toIssueNode({ id: 'I_99', number: 99, title: 'Dup', body: '', issueState: 'OPEN' });
+        node.projectItems = {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            { id: 'PVTI_99a', project: { id: PROJECT_ID }, fieldValueByName: { name: 'Todo', optionId: 'opt-todo' } },
+            { id: 'PVTI_99b', project: { id: PROJECT_ID }, fieldValueByName: { name: 'Todo', optionId: 'opt-todo' } },
+          ],
+        };
+        payload = { data: { repository: { issue: node } } };
+      } else if (!entry) {
+        payload = { data: { repository: { issue: null } } };
+      } else {
+        const node = toIssueNode(entry);
+        node.projectItems = {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            {
+              id: entry.itemId,
+              project: { id: PROJECT_ID },
+              fieldValueByName: {
+                name: entry.status,
+                optionId: OPTIONS.find((o) => o.name === entry.status)?.id ?? null,
+              },
+            },
+          ],
+        };
+        payload = { data: { repository: { issue: node } } };
+      }
+    } else if (query.includes('T3UpdateStatus')) {
+      mutationsCount += 1;
+      if (!skipMutationPersist) {
+        const opt = OPTIONS.find((o) => o.id === variables.optionId);
+        for (const entry of issuesState.values()) {
+          if (entry.itemId === variables.itemId && opt) {
+            entry.status = opt.name;
+          }
+        }
+      }
+      payload = { data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: variables.itemId } } } };
+    } else {
+      payload = { errors: [{ message: 'Unknown GraphQL operation' }] };
+    }
+
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+});
+
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const endpoint = `http://127.0.0.1:${server.address().port}/graphql`;
+const dir = await mkdtemp(join(tmpdir(), 'symphony-t3-smoke-'));
+
+try {
+  const workflowPath = join(dir, 'WORKFLOW.md');
+  const threadsPath = join(dir, 'threads.json');
+
+  await writeFile(
+    workflowPath,
+    `---
+t3:
+  repository: Acme/PowerAgent
+  project_id: ${PROJECT_ID}
+  endpoint: ${endpoint}
+  max_concurrent_agents: 2
+  states:
+    dispatch: [Todo]
+    in_progress: [In Progress]
+    resume: [Rework]
+    hold: [In Review, Test]
+    terminal: [Done]
+---
+Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
+`
+  );
+
+  async function runCli(args) {
+    const child = spawn('./symphony-t3', args, {
+      env: {
+        ...process.env,
+        GITHUB_TOKEN: TOKEN,
+        ERL_FLAGS: '+S 2:2',
+      },
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    const code = await new Promise((resolve) => child.on('close', resolve));
+
+    const trimmed = stdout.trim();
+    const lines = trimmed.split('\n');
+    assert.equal(lines.length, 1, `Expected single-line JSON stdout, got: ${stdout}`);
+    assert.ok(!stdout.includes(TOKEN), 'Token leaked to stdout');
+    assert.ok(!stderr.includes(TOKEN), 'Token leaked to stderr');
+
+    return { code, body: JSON.parse(trimmed), stderr };
+  }
+
+  const help = await runCli(['--help']);
+  assert.equal(help.code, 0);
+  assert.equal(help.body.ok, true);
+
+  const doctor = await runCli(['--workflow', workflowPath, 'doctor']);
+  assert.equal(doctor.code, 0);
+  assert.equal(doctor.body.ok, true);
+  assert.deepEqual(doctor.body.data.runtime, {
+    symphony_started: false,
+    phoenix_started: false,
+    orchestrator_started: false,
+  });
+  assert.equal(doctor.body.data.project_id, PROJECT_ID);
+  assert.equal(doctor.body.data.status_field_id, FIELD_ID);
+
+  const openList = await runCli(['--workflow', workflowPath, 'issues', 'list']);
+  assert.equal(openList.code, 0);
+  assert.deepEqual(
+    openList.body.data.map((i) => i.number),
+    [1, 2]
+  );
+
+  const allList = await runCli(['--workflow', workflowPath, 'issues', 'list', '--all']);
+  assert.equal(allList.code, 0);
+  assert.deepEqual(
+    allList.body.data.map((i) => i.number),
+    [1, 2, 3]
+  );
+
+  await writeFile(
+    threadsPath,
+    JSON.stringify([
+      { thread_id: 'thread-2', status: 'idle', title: '[Acme/PowerAgent#2] Rework PR' },
+      { thread_id: 'thread-3', status: 'idle', issue_ref: 'Acme/PowerAgent#3' },
+    ])
+  );
+
+  const plan1 = await runCli(['--workflow', workflowPath, 'plan', '--threads', threadsPath]);
+  assert.equal(plan1.code, 0);
+  assert.deepEqual(
+    plan1.body.data.actions.map((a) => `${a.action}:${a.issue_ref}`),
+    ['release:Acme/PowerAgent#3', 'resume:Acme/PowerAgent#2', 'dispatch:Acme/PowerAgent#1']
+  );
+
+  const prompt1 = await runCli(['--workflow', workflowPath, 'prompt', 'Acme/PowerAgent#1']);
+  assert.equal(prompt1.code, 0);
+  assert.match(prompt1.body.data.prompt, /https:\/\/github\.com\/Acme\/PowerAgent\/issues\/1/);
+
+  const prompt2 = await runCli(['--workflow', workflowPath, 'prompt', 'Acme/PowerAgent#1', '--attempt', '2']);
+  assert.equal(prompt2.code, 0);
+  assert.match(prompt2.body.data.prompt, /attempt=2/);
+
+  const setStatus = await runCli([
+    '--workflow',
+    workflowPath,
+    'issue',
+    'status',
+    'Acme/PowerAgent#1',
+    '--from',
+    'Todo',
+    '--to',
+    'In Progress',
+  ]);
+  assert.equal(setStatus.code, 0);
+  assert.equal(setStatus.body.data.changed, true);
+  assert.equal(setStatus.body.data.status, 'In Progress');
+  assert.equal(mutationsCount, 1);
+
+  const setIdempotent = await runCli([
+    '--workflow',
+    workflowPath,
+    'issue',
+    'status',
+    'Acme/PowerAgent#1',
+    '--from',
+    'Todo',
+    '--to',
+    'In Progress',
+  ]);
+  assert.equal(setIdempotent.code, 0);
+  assert.equal(setIdempotent.body.data.changed, false);
+  assert.equal(mutationsCount, 1);
+
+  await writeFile(
+    threadsPath,
+    JSON.stringify([
+      { thread_id: 'thread-1', status: 'running', title: '[Acme/PowerAgent#1] Ship planner' },
+      { thread_id: 'thread-2', status: 'running', issue_ref: 'Acme/PowerAgent#2' },
+      { thread_id: 'thread-3', status: 'archived', issue_ref: 'Acme/PowerAgent#3' },
+    ])
+  );
+
+  const plan2 = await runCli(['--workflow', workflowPath, 'plan', '--threads', threadsPath]);
+  assert.equal(plan2.code, 0);
+  assert.deepEqual(plan2.body.data.actions, []);
+  assert.equal(plan2.body.data.summary.dispatched, 0);
+  assert.equal(plan2.body.data.summary.running, 2);
+
+  const conflict = await runCli([
+    '--workflow',
+    workflowPath,
+    'issue',
+    'status',
+    'Acme/PowerAgent#1',
+    '--from',
+    'Todo',
+    '--to',
+    'In Review',
+  ]);
+  assert.equal(conflict.code, 3);
+  assert.equal(conflict.body.error.code, 'state_conflict');
+
+  const missing = await runCli(['--workflow', workflowPath, 'issues', 'get', 'Acme/PowerAgent#404']);
+  assert.equal(missing.code, 4);
+  assert.equal(missing.body.error.code, 'not_found');
+
+  const closed = await runCli([
+    '--workflow',
+    workflowPath,
+    'issue',
+    'status',
+    'Acme/PowerAgent#3',
+    '--from',
+    'Done',
+    '--to',
+    'Todo',
+  ]);
+  assert.equal(closed.code, 5);
+  assert.equal(closed.body.error.code, 'issue_closed');
+
+  const disallowed = await runCli([
+    '--workflow',
+    workflowPath,
+    'issue',
+    'status',
+    'Acme/PowerAgent#1',
+    '--from',
+    'In Progress',
+    '--to',
+    'Bogus',
+  ]);
+  assert.equal(disallowed.code, 5);
+  assert.equal(disallowed.body.error.code, 'transition_not_allowed');
+
+  const ambiguous = await runCli(['--workflow', workflowPath, 'issues', 'get', 'Acme/PowerAgent#99']);
+  assert.equal(ambiguous.code, 6);
+  assert.equal(ambiguous.body.error.code, 'ambiguous_binding');
+
+  const usage = await runCli(['--workflow', workflowPath, 'bogus']);
+  assert.equal(usage.code, 2);
+  assert.equal(usage.body.error.code, 'usage');
+
+  skipMutationPersist = true;
+  const mismatch = await runCli([
+    '--workflow',
+    workflowPath,
+    'issue',
+    'status',
+    'Acme/PowerAgent#1',
+    '--from',
+    'In Progress',
+    '--to',
+    'In Review',
+  ]);
+  assert.equal(mismatch.code, 1);
+  assert.equal(mismatch.body.error.code, 'readback_mismatch');
+} finally {
+  server.close();
+  await rm(dir, { recursive: true, force: true });
+}
