@@ -19,9 +19,9 @@ const OPTIONS = [
 ];
 
 const issuesState = new Map([
-  [1, { id: 'I_1', number: 1, title: 'Ship planner', body: 'Build V3', issueState: 'OPEN', status: 'Todo', statusUpdatedAt: '2026-12-09T04:00:00Z', itemId: 'PVTI_1' }],
-  [2, { id: 'I_2', number: 2, title: 'Rework PR', body: 'Fix review', issueState: 'OPEN', status: 'Rework', statusUpdatedAt: '2026-12-09T05:00:00Z', itemId: 'PVTI_2' }],
-  [3, { id: 'I_3', number: 3, title: 'Closed item', body: 'Already closed', issueState: 'CLOSED', status: 'Done', statusUpdatedAt: '2026-12-09T06:00:00Z', itemId: 'PVTI_3' }],
+  [1, { id: 'I_1', number: 1, title: 'Ship planner', body: 'Build V3', issueState: 'OPEN', status: 'Todo', statusUpdatedAt: '2026-12-09T04:00:00Z', itemId: 'PVTI_1', assignees: ['fuyou-lxm'] }],
+  [2, { id: 'I_2', number: 2, title: 'Rework PR', body: 'Fix review', issueState: 'OPEN', status: 'Rework', statusUpdatedAt: '2026-12-09T05:00:00Z', itemId: 'PVTI_2', assignees: ['RoadRay1999'] }],
+  [3, { id: 'I_3', number: 3, title: 'Closed item', body: 'Already closed', issueState: 'CLOSED', status: 'Done', statusUpdatedAt: '2026-12-09T06:00:00Z', itemId: 'PVTI_3', assignees: [] }],
 ]);
 
 let skipMutationPersist = false;
@@ -40,6 +40,7 @@ function toIssueNode(entry, repo = 'Acme/PowerAgent') {
     createdAt: '2026-12-09T01:00:00Z',
     updatedAt: '2026-12-09T02:00:00Z',
     repository: { nameWithOwner: repo },
+    assignees: { nodes: (entry.assignees ?? []).map((login) => ({ login })) },
     labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'v3' }] },
   };
 }
@@ -71,6 +72,7 @@ const server = createServer((req, res) => {
         },
       };
     } else if (query.includes('T3ProjectItems')) {
+      assert.ok(query.includes('assignees(first: 20)'), 'Expected T3ProjectItems to request assignees');
       const nodes = [
         { id: 'PVTI_draft', fieldValueByName: { name: 'Todo', optionId: 'opt-todo', updatedAt: '2026-12-09T01:00:00Z', field: { id: FIELD_ID } }, content: { __typename: 'DraftIssue' } },
         ...Array.from(issuesState.values()).map((entry) => ({
@@ -94,6 +96,7 @@ const server = createServer((req, res) => {
         },
       };
     } else if (query.includes('T3GetIssue')) {
+      assert.ok(query.includes('assignees(first: 20)'), 'Expected T3GetIssue to request assignees');
       const entry = issuesState.get(variables.number);
       if (variables.number === 99) {
         const node = toIssueNode({ id: 'I_99', number: 99, title: 'Dup', body: '', issueState: 'OPEN' });
@@ -152,6 +155,7 @@ const dir = await mkdtemp(join(tmpdir(), 'symphony-t3-smoke-'));
 
 try {
   const workflowPath = join(dir, 'WORKFLOW.md');
+  const filteredWorkflowPath = join(dir, 'FILTERED_WORKFLOW.md');
   const badPromptWorkflowPath = join(dir, 'BAD_PROMPT.md');
   const threadsPath = join(dir, 'threads.json');
 
@@ -178,6 +182,28 @@ t3:
     terminal: [Done]
 ---
 Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
+`
+  );
+
+  await writeFile(
+    filteredWorkflowPath,
+    `---
+t3:
+  repository: Acme/PowerAgent
+  project_id: ${PROJECT_ID}
+  t3_project_id: proj-komp-smoke
+  assignees: [FUYOU-LXM]
+  endpoint: ${endpoint}
+  base_ref: origin/master
+  max_concurrent_agents: 3
+  states:
+    dispatch: [Todo]
+    in_progress: [In Progress]
+    resume: [Rework]
+    hold: [In Review, Test]
+    terminal: [Done]
+---
+Run filtered lead skill on {{ issue.url }} ({{ issue.identifier }})
 `
   );
 
@@ -241,7 +267,14 @@ Broken {{ missing_var }}
     orchestrator_started: false,
   });
   assert.equal(doctor.body.data.project_id, PROJECT_ID);
+  assert.equal(doctor.body.data.t3_project_id, null);
+  assert.equal(doctor.body.data.assignees, null);
   assert.equal(doctor.body.data.status_field_id, FIELD_ID);
+
+  const filteredDoctor = await runCli([`--workflow=${filteredWorkflowPath}`, 'doctor']);
+  assert.equal(filteredDoctor.code, 0);
+  assert.equal(filteredDoctor.body.data.t3_project_id, 'proj-komp-smoke');
+  assert.deepEqual(filteredDoctor.body.data.assignees, ['FUYOU-LXM']);
 
   const openList = await runCli(['--workflow', workflowPath, 'issues', 'list']);
   assert.equal(openList.code, 0);
@@ -249,6 +282,12 @@ Broken {{ missing_var }}
     openList.body.data.map((i) => i.number),
     [1, 2]
   );
+  assert.deepEqual(openList.body.data[0].assignees, ['fuyou-lxm']);
+  assert.deepEqual(openList.body.data[1].assignees, ['RoadRay1999']);
+
+  const gotIssue1 = await runCli(['--workflow', workflowPath, 'issues', 'get', 'Acme/PowerAgent#1']);
+  assert.equal(gotIssue1.code, 0);
+  assert.deepEqual(gotIssue1.body.data.assignees, ['fuyou-lxm']);
 
   const allList = await runCli(['--workflow', workflowPath, 'issues', 'list', '--all']);
   assert.equal(allList.code, 0);
@@ -314,6 +353,71 @@ Broken {{ missing_var }}
     tool: 'link_issue',
     arguments: { threadId: '$launched.threadId', url: 'https://github.com/Acme/PowerAgent/issues/1' },
   });
+  assert.equal('projectId' in plan1.body.data.actions[2].tool_calls[0].arguments, false);
+  assert.equal('projectId' in plan1.body.data.actions[2].tool_calls[1].arguments, false);
+
+  const filteredThreadsPayload = JSON.stringify({
+    currentThreadId: 'thread-orchestrator',
+    threads: [
+      {
+        threadId: 'thread-2-err',
+        status: 'failed',
+        title: '[Acme/PowerAgent#2] Teammate errored thread still reported',
+        updatedAt: '2026-12-09T04:30:00.000Z',
+      },
+      {
+        threadId: 'thread-3',
+        status: 'idle',
+        issueRef: 'https://github.com/Acme/PowerAgent/issues/3',
+        updatedAt: '2026-12-09T05:00:00.000Z',
+      },
+    ],
+  });
+
+  issuesState.set(4, {
+    id: 'I_4',
+    number: 4,
+    title: 'Teammate Todo',
+    body: 'Not mine',
+    issueState: 'OPEN',
+    status: 'Todo',
+    statusUpdatedAt: '2026-12-09T04:10:00Z',
+    itemId: 'PVTI_4',
+    assignees: ['other-teammate'],
+  });
+  issuesState.set(5, {
+    id: 'I_5',
+    number: 5,
+    title: 'Teammate Rework missing thread',
+    body: 'Not mine',
+    issueState: 'OPEN',
+    status: 'Rework',
+    statusUpdatedAt: '2026-12-09T04:20:00Z',
+    itemId: 'PVTI_5',
+    assignees: ['other-teammate'],
+  });
+
+  const filteredPlan = await runCli(
+    ['--workflow', filteredWorkflowPath, 'plan', '--threads', '-'],
+    filteredThreadsPayload
+  );
+  assert.equal(filteredPlan.code, 0);
+  assert.deepEqual(
+    filteredPlan.body.data.actions.map((a) => `${a.action}:${a.issue_ref}:${a.reason ?? ''}`),
+    ['release:Acme/PowerAgent#3:issue_closed', 'report:Acme/PowerAgent#2:thread_error', 'dispatch:Acme/PowerAgent#1:']
+  );
+  assert.equal(filteredPlan.body.data.actions[2].tool_calls[0].arguments.projectId, 'proj-komp-smoke');
+  assert.deepEqual(filteredPlan.body.data.actions[2].tool_calls[1], {
+    tool: 'link_issue',
+    arguments: {
+      threadId: '$launched.threadId',
+      url: 'https://github.com/Acme/PowerAgent/issues/1',
+      projectId: 'proj-komp-smoke',
+    },
+  });
+
+  issuesState.delete(4);
+  issuesState.delete(5);
 
   const unclaimedPayload = JSON.stringify({
     currentThreadId: 'thread-orchestrator',

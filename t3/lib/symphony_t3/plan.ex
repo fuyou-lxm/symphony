@@ -393,6 +393,14 @@ defmodule SymphonyT3.Plan do
   end
 
   defp role_specific_reports(issue, attached, config) do
+    if issue_matches_assignees?(issue, config) do
+      matching_role_reports(issue, attached, config)
+    else
+      []
+    end
+  end
+
+  defp matching_role_reports(issue, attached, config) do
     case classify_resume_issue(issue, attached, config) do
       :missing_thread ->
         [%{action: "report", issue_ref: issue.ref, thread_id: nil, reason: "missing_thread_for_resume"}]
@@ -444,7 +452,7 @@ defmodule SymphonyT3.Plan do
   end
 
   defp classify_resume_issue(issue, attached, config) do
-    if issue.issue_state == "OPEN" and role_for(issue, config) == :resume do
+    if open_matching_role?(issue, config, :resume) do
       classify_attached_resume_threads(issue, attached)
     else
       :not_resume
@@ -529,7 +537,16 @@ defmodule SymphonyT3.Plan do
   end
 
   defp dispatchable?(issue, attached, config) do
-    issue.issue_state == "OPEN" and attached == [] and role_for(issue, config) == :dispatch
+    attached == [] and open_matching_role?(issue, config, :dispatch)
+  end
+
+  defp open_matching_role?(issue, config, expected_role) do
+    issue.issue_state == "OPEN" and role_for(issue, config) == expected_role and
+      issue_matches_assignees?(issue, config)
+  end
+
+  defp issue_matches_assignees?(issue, config) do
+    Config.matches_assignees?(config, List.wrap(Map.get(issue, :assignees)))
   end
 
   defp closed_or_terminal?(issue, config) do
@@ -556,10 +573,15 @@ defmodule SymphonyT3.Plan do
         "clientRequestId" => action.client_request_id
       }
       |> maybe_put_arg("modelSelection", config.model_selection)
+      |> maybe_put_arg("projectId", config.t3_project_id)
+
+    link_issue_args =
+      %{"threadId" => "$launched.threadId", "url" => action.url}
+      |> maybe_put_arg("projectId", config.t3_project_id)
 
     tool_calls = [
       %{tool: "t3_thread_launch", arguments: launch_args},
-      %{tool: "link_issue", arguments: %{"threadId" => "$launched.threadId", "url" => action.url}}
+      %{tool: "link_issue", arguments: link_issue_args}
     ]
 
     Map.put(action, :tool_calls, tool_calls)

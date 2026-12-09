@@ -35,6 +35,7 @@ defmodule SymphonyT3.PlanTest do
       status_updated_at: Keyword.get(opts, :status_updated_at),
       issue_state: Keyword.get(opts, :issue_state, "OPEN"),
       state_reason: nil,
+      assignees: Keyword.get(opts, :assignees, []),
       labels: [],
       project_item_id: "PVTI_#{number}",
       created_at: "2026-12-09T00:00:00Z",
@@ -424,6 +425,97 @@ defmodule SymphonyT3.PlanTest do
            }
   end
 
+  test "compute filters dispatch, resume, and role reports by assignees while preserving release and thread errors" do
+    config = build_config(5, %{"assignees" => ["fuyou-lxm", "roadray1999"]})
+
+    issues = [
+      issue(1, "Todo", assignees: ["teammate"]),
+      Map.delete(issue(2, "Todo"), :assignees),
+      issue(3, "Rework", assignees: ["teammate"]),
+      issue(4, "Rework", assignees: ["teammate"], status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(5, "Rework", assignees: ["teammate"], status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(6, "Rework", assignees: ["teammate"]),
+      issue(7, "Done", assignees: ["teammate"]),
+      issue(8, "In Progress", issue_state: "CLOSED", assignees: []),
+      issue(9, "Todo", title: "My Todo", assignees: ["teammate", "FUYOU-LXM"]),
+      issue(10, "Rework", assignees: ["RoadRay1999"], status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(11, "Rework", assignees: ["fuyou-lxm"]),
+      issue(12, "Rework", assignees: ["roadray1999"], status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(13, "Todo", assignees: ["fuyou-lxm"])
+    ]
+
+    threads = [
+      %{thread_id: "t-2-wedged", status: "idle", issue_ref: "Acme/PowerAgent#2"},
+      %{
+        thread_id: "t-4-unclaimed",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#4",
+        updated_at: ~U[2026-12-09 10:05:00Z]
+      },
+      %{thread_id: "t-5-idle", status: "idle", issue_ref: "Acme/PowerAgent#5", updated_at: ~U[2026-12-09 09:50:00Z]},
+      %{thread_id: "t-6-err", status: "error", issue_ref: "Acme/PowerAgent#6"},
+      %{thread_id: "t-7-done", status: "idle", issue_ref: "Acme/PowerAgent#7"},
+      %{thread_id: "t-8-closed", status: "idle", issue_ref: "Acme/PowerAgent#8"},
+      %{
+        thread_id: "t-10-resume",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#10",
+        updated_at: ~U[2026-12-09 09:50:00Z]
+      },
+      %{
+        thread_id: "t-12-unclaimed",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#12",
+        updated_at: ~U[2026-12-09 10:05:00Z]
+      },
+      %{thread_id: "t-13-wedged", status: "idle", issue_ref: "Acme/PowerAgent#13"},
+      %{thread_id: "t-orphan", status: "error", issue_ref: "Acme/PowerAgent#999"}
+    ]
+
+    result = Plan.compute(issues, threads, config)
+
+    assert Enum.filter(result.actions, &(&1.action == "release")) == [
+             %{action: "release", issue_ref: "Acme/PowerAgent#7", thread_id: "t-7-done", reason: "terminal_state"},
+             %{action: "release", issue_ref: "Acme/PowerAgent#8", thread_id: "t-8-closed", reason: "issue_closed"}
+           ]
+
+    assert Enum.filter(result.actions, &(&1.action == "report")) == [
+             %{action: "report", issue_ref: "Acme/PowerAgent#6", thread_id: "t-6-err", reason: "thread_error"},
+             %{action: "report", issue_ref: "Acme/PowerAgent#11", thread_id: nil, reason: "missing_thread_for_resume"},
+             %{
+               action: "report",
+               issue_ref: "Acme/PowerAgent#12",
+               thread_id: "t-12-unclaimed",
+               reason: "resume_unclaimed"
+             },
+             %{
+               action: "report",
+               issue_ref: "Acme/PowerAgent#13",
+               thread_id: "t-13-wedged",
+               reason: "dispatch_thread_idle"
+             },
+             %{action: "report", issue_ref: "Acme/PowerAgent#999", thread_id: "t-orphan", reason: "orphan_thread_error"}
+           ]
+
+    assert [%{action: "resume", issue_ref: "Acme/PowerAgent#10", thread_id: "t-10-resume"}] =
+             Enum.filter(result.actions, &(&1.action == "resume"))
+
+    assert [%{action: "dispatch", issue_ref: "Acme/PowerAgent#9", title: "[Acme/PowerAgent#9] My Todo"}] =
+             Enum.filter(result.actions, &(&1.action == "dispatch"))
+
+    assert result.summary == %{
+             running: 0,
+             max_concurrent_agents: 5,
+             available_slots_before: 5,
+             available_slots_after: 3,
+             dispatched: 1,
+             resumed: 1,
+             released: 2,
+             reported: 5,
+             skipped_capacity: 0
+           }
+  end
+
   test "attach_tool_calls builds ready-to-execute tool_calls for dispatch, resume, release, and report" do
     base_plan = %{
       actions: [
@@ -540,6 +632,7 @@ defmodule SymphonyT3.PlanTest do
 
     full_cfg =
       build_config(2, %{
+        "t3_project_id" => "proj-komp-target",
         "base_ref" => "origin/master",
         "model_selection" => %{
           "model" => "gpt-5.4",
@@ -558,7 +651,12 @@ defmodule SymphonyT3.PlanTest do
              ~s(symphony-t3 --workflow "/abs/WORKFLOW.md" issue status "Acme/PowerAgent#3" --from "In Progress" --to "In Review")
            )
 
-    [%{tool: "t3_thread_launch", arguments: full_launch_args}, _] = disp_full.tool_calls
+    [
+      %{tool: "t3_thread_launch", arguments: full_launch_args},
+      %{tool: "link_issue", arguments: full_link_args}
+    ] = disp_full.tool_calls
+
+    assert full_launch_args["projectId"] == "proj-komp-target"
 
     assert full_launch_args["workspaceStrategy"] == %{
              "type" => "worktree",
@@ -571,6 +669,12 @@ defmodule SymphonyT3.PlanTest do
              "provider" => "codex",
              "instanceId" => "inst-1",
              "options" => %{"reasoningEffort" => "high"}
+           }
+
+    assert full_link_args == %{
+             "threadId" => "$launched.threadId",
+             "url" => "https://github.com/Acme/PowerAgent/issues/4",
+             "projectId" => "proj-komp-target"
            }
   end
 end

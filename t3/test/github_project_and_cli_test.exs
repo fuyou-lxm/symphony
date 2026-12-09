@@ -289,8 +289,8 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       option["name"]
     end
 
-    def issue_content(number, repo_with_owner, issue_state, title, labels_truncated?) do
-      %{
+    def issue_content(number, repo_with_owner, issue_state, title, labels_truncated?, assignees \\ []) do
+      base = %{
         "__typename" => "Issue",
         "id" => "I_#{number}",
         "number" => number,
@@ -307,6 +307,20 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
           "nodes" => [%{"name" => "p1"}]
         }
       }
+
+      case assignees do
+        :omit ->
+          base
+
+        list when is_list(list) ->
+          nodes =
+            Enum.map(list, fn
+              login when is_binary(login) -> %{"login" => login}
+              raw -> raw
+            end)
+
+          Map.put(base, "assignees", %{"nodes" => nodes})
+      end
     end
   end
 
@@ -335,6 +349,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     truncated? = Keyword.get(opts, :labels_truncated, false)
     field_id = Keyword.get(opts, :field_id, "PVTSSF_status")
     status_updated_at = Keyword.get(opts, :status_updated_at, "2026-12-09T03:00:00Z")
+    assignees = Keyword.get(opts, :assignees, [])
 
     field_val =
       if is_binary(status_name) do
@@ -351,7 +366,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     %{
       "id" => id,
       "fieldValueByName" => field_val,
-      "content" => FakeGitHubServer.issue_content(number, repo, issue_state, title, truncated?)
+      "content" => FakeGitHubServer.issue_content(number, repo, issue_state, title, truncated?, assignees)
     }
   end
 
@@ -360,10 +375,13 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       project_id: "PVT_1",
       fields: default_fields(),
       items: [
-        project_item("PVTI_20", 20, "In Progress"),
-        project_item("PVTI_10", 10, "Todo", title: "Implement V3"),
-        project_item("PVTI_30", 30, "Done", issue_state: "CLOSED"),
-        project_item("PVTI_40", 40, nil, title: nil)
+        project_item("PVTI_20", 20, "In Progress", assignees: ["teammate"]),
+        project_item("PVTI_10", 10, "Todo",
+          title: "Implement V3",
+          assignees: ["fuyou-lxm", %{"login" => "  "}, nil, %{}, %{"login" => "roadray1999"}]
+        ),
+        project_item("PVTI_30", 30, "Done", issue_state: "CLOSED", assignees: []),
+        project_item("PVTI_40", 40, nil, title: nil, assignees: :omit)
       ],
       extra_repo_issues: %{},
       mode: :normal,
@@ -441,13 +459,17 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert {:ok, report} = CLI.evaluate(["--workflow", ctx.workflow_path, "doctor"])
     assert report.project_id == "PVT_1"
     assert report.project_title == "PowerAgent Roadmap"
+    assert report.t3_project_id == nil
+    assert report.assignees == nil
     assert report.status_field_id == "PVTSSF_status"
     assert report.status_field_name == "Status"
     assert length(report.options) == 6
     assert report.runtime == %{symphony_started: false, phoenix_started: false, orchestrator_started: false}
 
-    by_id_cfg = %{ctx.config | status_field_id: "PVTSSF_status"}
-    assert {:ok, %{status_field_id: "PVTSSF_status"}} = GitHubProject.doctor(by_id_cfg)
+    by_id_cfg = %{ctx.config | status_field_id: "PVTSSF_status", t3_project_id: "proj-komp", assignees: ["fuyou-lxm"]}
+
+    assert {:ok, %{status_field_id: "PVTSSF_status", t3_project_id: "proj-komp", assignees: ["fuyou-lxm"]}} =
+             GitHubProject.doctor(by_id_cfg)
 
     missing_field_cfg = %{ctx.config | status_field_id: "PVTSSF_absent"}
     assert {:error, :ambiguous_binding, _, _} = GitHubProject.doctor(missing_field_cfg)
@@ -479,8 +501,17 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
   test "issues list paginates, skips non-issues and other repos, filters, sorts, and handles truncation", ctx do
     assert {:ok, open_issues} = CLI.evaluate(["issues", "list", "--workflow", ctx.workflow_path])
     assert Enum.map(open_issues, & &1.number) == [10, 20, 40]
+    assert Enum.at(open_issues, 0).assignees == ["fuyou-lxm", "roadray1999"]
+    assert Enum.at(open_issues, 1).assignees == ["teammate"]
+    assert Enum.at(open_issues, 2).assignees == []
     assert Enum.at(open_issues, 2).state == nil
     assert Enum.at(open_issues, 2).title == ""
+
+    recorded_queries = Agent.get(ctx.agent, & &1.queries)
+
+    assert Enum.any?(recorded_queries, fn {q, _} ->
+             String.contains?(q, "T3ProjectItems") and String.contains?(q, "assignees(first: 20)")
+           end)
 
     assert {:ok, all_issues} = CLI.evaluate(["--workflow", ctx.workflow_path, "issues", "list", "--all"])
     assert Enum.map(all_issues, & &1.number) == [10, 20, 30, 40]
@@ -545,7 +576,19 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert issue.ref == "Acme/PowerAgent#10"
     assert issue.identifier == "Acme/PowerAgent#10"
     assert issue.state == "Todo"
+    assert issue.assignees == ["fuyou-lxm", "roadray1999"]
     assert issue.project_item_id == "PVTI_10"
+
+    assert {:ok, issue_no_assignees} =
+             CLI.evaluate(["--workflow", ctx.workflow_path, "issues", "get", "Acme/PowerAgent#40"])
+
+    assert issue_no_assignees.assignees == []
+
+    recorded_queries = Agent.get(ctx.agent, & &1.queries)
+
+    assert Enum.any?(recorded_queries, fn {q, _} ->
+             String.contains?(q, "T3GetIssue") and String.contains?(q, "assignees(first: 20)")
+           end)
 
     assert {:error, :usage, _, _} = CLI.evaluate(["--workflow", ctx.workflow_path, "issues", "get", "bad-ref"])
 
@@ -814,7 +857,13 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert {:error, :invalid_threads, _, %{path: "-"}} = err_result
 
     Agent.update(ctx.agent, fn state ->
-      item_11 = project_item("PVTI_11", 11, "Todo", title: "Second dispatch", status_updated_at: "2026-12-09T03:30:00Z")
+      item_11 =
+        project_item("PVTI_11", 11, "Todo",
+          title: "Second dispatch",
+          status_updated_at: "2026-12-09T03:30:00Z",
+          assignees: ["other-teammate"]
+        )
+
       %{state | items: state.items ++ [item_11]}
     end)
 
@@ -832,6 +881,45 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert dispatch_11.issue_ref == "Acme/PowerAgent#11"
     assert String.contains?(hd(dispatch_10.tool_calls).arguments["message"], "Acme/PowerAgent#10")
     assert String.contains?(hd(dispatch_11.tool_calls).arguments["message"], "Acme/PowerAgent#11")
+
+    filtered_wf = Path.join(ctx.dir, "FILTERED_WORKFLOW.md")
+
+    File.write!(
+      filtered_wf,
+      """
+      ---
+      t3:
+        repository: Acme/PowerAgent
+        project_id: PVT_1
+        t3_project_id: proj-komp-target
+        assignees: [FUYOU-LXM]
+        endpoint: #{ctx.endpoint}
+        max_concurrent_agents: 2
+        states:
+          dispatch: [Todo]
+          in_progress: [In Progress]
+          resume: [Rework]
+          hold: [In Review, Test]
+          terminal: [Done]
+      ---
+      Execute lead skill for {{ issue.url }} ({{ issue.identifier }})
+      """
+    )
+
+    {:ok, filtered_io} = StringIO.open("[]")
+
+    filtered_plan =
+      with_group_leader(filtered_io, fn ->
+        CLI.evaluate(["--workflow", filtered_wf, "plan", "--threads", "-"])
+      end)
+
+    StringIO.close(filtered_io)
+
+    assert {:ok, %{actions: [only_dispatch_10]}} = filtered_plan
+    assert only_dispatch_10.issue_ref == "Acme/PowerAgent#10"
+    [launch_call, link_call] = only_dispatch_10.tool_calls
+    assert launch_call.arguments["projectId"] == "proj-komp-target"
+    assert link_call.arguments["projectId"] == "proj-komp-target"
 
     assert {:ok, %{ref: "Acme/PowerAgent#10", attempt: nil, prompt: prompt_first}} =
              CLI.evaluate(["--workflow", ctx.workflow_path, "prompt", "Acme/PowerAgent#10"])

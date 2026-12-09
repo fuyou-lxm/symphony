@@ -10,9 +10,9 @@ You are the execution driver for `symphony-t3`. All scheduling policy and tool-c
 ## Reconciliation Tick (3-Step Copy-Execute Loop)
 
 1. **Observe T3 threads**
-   - Run this Orchestrator inside the target repository's T3 project, or pass that target project's `projectId` explicitly to `t3_thread_list`, `t3_thread_launch`, and `link_issue`.
+   - Run this Orchestrator inside the target repository's T3 project, or configure `t3.t3_project_id` in `WORKFLOW.md` (when `t3.t3_project_id` is set, pass it as `projectId` to `t3_thread_list`, and `symphony-t3 plan` automatically injects `projectId` into `t3_thread_launch` and `link_issue` `tool_calls`).
    - Load `t3_thread_list`, `t3_thread_launch`, `t3_thread_send`, `t3_thread_organize`, `link_issue`, and optional `list_thread_issues` / `schedule_task` via `tool_search` if deferred.
-   - Call `t3_thread_list(includeSubagents: false, titleContains: "[owner/repo#")` (replacing `owner/repo` with `t3.repository` from `WORKFLOW.md`), paginating across every `cursor` and excluding `currentThreadId`.
+   - Call `t3_thread_list(includeSubagents: false, titleContains: "[owner/repo#")` (replacing `owner/repo` with `t3.repository` from `WORKFLOW.md`, and passing `projectId` from `t3.t3_project_id` when configured), paginating across every `cursor` and excluding `currentThreadId`.
    - `t3_thread_list` already returns `{"currentThreadId": "...", "threads": [{"threadId": "...", "title": "...", "status": "...", "updatedAt": "...", ...}]}`. Optional `list_thread_issues` (with an unfiltered `t3_thread_list`) is only needed when recovering threads that lack `[owner/repo#N]` titles.
    - `symphony-t3 plan` accepts the native `t3_thread_list` wrapper object (automatically skipping `currentThreadId`) or a merged `threads` array, and normalizes T3 statuses automatically (`preparing`, `queued`, `starting`, `running`, `waiting` become `running`; `idle`, `completed`, `interrupted`, `cancelled`, `rolled_back` become `idle`; `failed`, `error` become `error`; `archived` remains `archived`).
 
@@ -27,7 +27,7 @@ You are the execution driver for `symphony-t3`. All scheduling policy and tool-c
 
 3. **Execute `action.tool_calls` verbatim in order**
    - Process `data.actions` sequentially. Execute each `action.tool_calls` entry (`{"tool": "...", "arguments": {...}}`) in order:
-     - **`dispatch`**: run `t3_thread_launch` with the pre-built `arguments` (`title`, rendered `message`, `workspaceStrategy` such as `{"type": "worktree", "startFromOrigin": true, "baseRef": "..."}`, `clientRequestId`, and optional `modelSelection`), then substitute `"$launched.threadId"` in the following `link_issue` call with the `threadId` returned by `t3_thread_launch` (passing `projectId` to both calls if running outside the target project).
+     - **`dispatch`**: run `t3_thread_launch` with the pre-built `arguments` (`title`, rendered `message`, `workspaceStrategy` such as `{"type": "worktree", "startFromOrigin": true, "baseRef": "..."}`, `clientRequestId`, and optional `modelSelection` / `projectId`), then substitute `"$launched.threadId"` in the following `link_issue` call with the `threadId` returned by `t3_thread_launch` (`plan` automatically injects `projectId` into both calls when `t3.t3_project_id` is configured; only pass `projectId` manually if running outside the target project without `t3.t3_project_id`).
      - **`resume`**: run the pre-built `t3_thread_send` call (`threadId`, `mode: "queue"`, `clientRequestId`, and `message` instructing the Run to claim `--to "In Progress"` before editing code and move to `In Review` afterward).
      - **`release`**: run the pre-built `t3_thread_organize` call (`threadId`, `action: "archive"`).
      - **`report`**: `action.tool_calls` is `[]`; surface `action.issue_ref`, `action.thread_id`, and `action.reason` (`thread_error`, `missing_thread_for_resume`, `orphan_thread_error`, `dispatch_thread_idle`, `resume_unclaimed`) in the Inbox.

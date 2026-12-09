@@ -25,6 +25,8 @@ defmodule SymphonyT3.ConfigTest do
     assert config.owner == "Acme"
     assert config.repo == "PowerAgent"
     assert config.project_id == "PVT_kwDOExample"
+    assert config.t3_project_id == nil
+    assert config.assignees == nil
     assert config.status_field == "Status"
     assert config.status_field_id == nil
     assert config.endpoint == "https://api.github.com/graphql"
@@ -32,6 +34,8 @@ defmodule SymphonyT3.ConfigTest do
     assert config.base_ref == nil
     assert config.model_selection == nil
     assert config.max_concurrent_agents == 1
+    assert Config.matches_assignees?(config, [])
+    assert Config.matches_assignees?(config, ["anyone"])
 
     assert {:ok, {:dispatch, "Todo"}} = Config.state_role(config, "  todo ")
     assert {:ok, {:in_progress, "In Progress"}} = Config.state_role(config, "IN PROGRESS")
@@ -47,6 +51,8 @@ defmodule SymphonyT3.ConfigTest do
       "t3" => %{
         "repository" => "org/repo",
         "project_id" => " PVT_123 ",
+        "t3_project_id" => " proj-komp-1 ",
+        "assignees" => ["fuyou-lxm", "RoadRay1999", "FUYOU-LXM", "roadray1999"],
         "status_field" => " Stage ",
         "status_field_id" => " PVTSSF_9 ",
         "endpoint" => " http://127.0.0.1:4000/graphql ",
@@ -75,6 +81,8 @@ defmodule SymphonyT3.ConfigTest do
 
     assert {:ok, config} = Config.from_workflow(front_matter)
     assert config.project_id == "PVT_123"
+    assert config.t3_project_id == "proj-komp-1"
+    assert config.assignees == ["fuyou-lxm", "RoadRay1999"]
     assert config.status_field == "Stage"
     assert config.status_field_id == "PVTSSF_9"
     assert config.endpoint == "http://127.0.0.1:4000/graphql"
@@ -110,6 +118,48 @@ defmodule SymphonyT3.ConfigTest do
              Config.from_workflow(valid_front_matter(%{"model_selection" => %{"model" => "gemini-4-carbon"}}))
 
     assert model_only_cfg.model_selection == %{"model" => "gemini-4-carbon"}
+  end
+
+  test "validates t3_project_id, assignees, and matches_assignees?/2" do
+    assert {:ok, nil_opts_cfg} =
+             Config.from_workflow(valid_front_matter(%{"t3_project_id" => nil, "assignees" => nil}))
+
+    assert nil_opts_cfg.t3_project_id == nil
+    assert nil_opts_cfg.assignees == nil
+    assert Config.matches_assignees?(nil_opts_cfg, [])
+    assert Config.matches_assignees?(nil_opts_cfg, ["teammate"])
+
+    for bad_t3_pid <- ["", "   ", 123, ["proj-1"], %{}] do
+      assert {:error, :invalid_config, _, %{field: "t3.t3_project_id"}} =
+               Config.from_workflow(valid_front_matter(%{"t3_project_id" => bad_t3_pid}))
+    end
+
+    for bad_assignees <- [
+          [],
+          "fuyou-lxm",
+          123,
+          %{},
+          [""],
+          ["   "],
+          [" fuyou-lxm"],
+          ["fuyou-lxm "],
+          ["two words"],
+          ["fuyou\nlxm"],
+          ["fuyou-lxm", 42],
+          [nil]
+        ] do
+      assert {:error, :invalid_config, _, %{field: "t3.assignees"}} =
+               Config.from_workflow(valid_front_matter(%{"assignees" => bad_assignees}))
+    end
+
+    assert {:ok, filtered_cfg} =
+             Config.from_workflow(valid_front_matter(%{"assignees" => ["fuyou-lxm", "RoadRay1999", "FUYOU-LXM"]}))
+
+    assert filtered_cfg.assignees == ["fuyou-lxm", "RoadRay1999"]
+    refute Config.matches_assignees?(filtered_cfg, [])
+    refute Config.matches_assignees?(filtered_cfg, ["someone-else"])
+    assert Config.matches_assignees?(filtered_cfg, ["FUYOU-LXM"])
+    assert Config.matches_assignees?(filtered_cfg, ["someone-else", "roadray1999"])
   end
 
   test "validates base_ref and model_selection edge cases" do

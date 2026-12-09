@@ -3,7 +3,9 @@ t3:
   repository: fuyou-lxm/PowerAgent
   project_id: PVT_kwDOExamplePowerAgent
   status_field: Status
-  base_ref: origin/main
+  # t3_project_id: <target-code-project-id>
+  # assignees: [fuyou-lxm, roadray1999]
+  base_ref: origin/master # target code repository default branch (e.g., KOMP uses origin/master)
   # model_selection:
   #   provider: codex
   #   model: gpt-5.4

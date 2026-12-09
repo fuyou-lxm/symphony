@@ -30,6 +30,8 @@ This writes `./symphony-t3`. Keep `symphony-t3` and `WORKFLOW.md` on Machine A a
 t3:
   repository: owner/repo
   project_id: PVT_kwDOExample
+  # t3_project_id: <target-code-project-id>
+  # assignees: [fuyou-lxm, roadray1999]
   status_field: Status
   # status_field_id: PVTSSF_lADOExample
   # endpoint: https://api.github.com/graphql
@@ -52,8 +54,10 @@ t3:
 Prompt body for {{ issue.identifier }} ({{ issue.url }})
 ```
 
-Optional launch configuration keys under `t3`:
+Optional filtering and launch configuration keys under `t3`:
 
+- `t3_project_id`: non-empty string identifying the target T3 Code project. When configured, `plan` injects `"projectId"` into `t3_thread_launch` and `link_issue` `tool_calls` (and the Orchestrator passes it as `projectId` to `t3_thread_list`).
+- `assignees`: non-empty list of non-empty, whitespace-free GitHub login strings (deduplicated case-insensitively). When configured, `plan` only dispatches, resumes, or emits open-issue role reports (`missing_thread_for_resume`, `resume_unclaimed`, `dispatch_thread_idle`) for issues with at least one matching assignee (case-insensitive), while still emitting `release` and `thread_error` / `orphan_thread_error` for attached threads.
 - `base_ref`: non-empty git ref without whitespace (for example `origin/master`), emitted as `workspaceStrategy.baseRef` on `dispatch` actions.
 - `model_selection`: map normalized to camelCase `modelSelection` (`model` required; optional `provider`, `instance_id`/`instanceId` normalized to `instanceId`, and `options` map) on `dispatch` actions.
 
@@ -87,7 +91,7 @@ Every command writes a single-line JSON envelope to `stdout` and redirects Logge
 - **Status normalization**: Normalizes `preparing`, `queued`, `starting`, `running`, `waiting` -> `running`; `idle`, `completed`, `interrupted`, `cancelled`, `rolled_back` -> `idle`; `failed`, `error` -> `error`; `archived` -> `archived`.
 - **Stateless `resume_unclaimed` guard**: When an open issue in a `resume` state (`Rework`) has no `running`/`error` blocker and its selected `idle` thread has `updated_at > issue.status_updated_at`, `plan` emits a `report` action with `reason: "resume_unclaimed"` instead of re-sending `resume`, without consuming a concurrency slot.
 - **Ready-to-execute `tool_calls`**: Every returned action includes `tool_calls` (`[{"tool": "...", "arguments": {...}}]`):
-  - `dispatch`: renders the `WORKFLOW.md` prompt inline and emits `t3_thread_launch` (with `workspaceStrategy` and optional `baseRef` / `modelSelection`) followed by `link_issue` (`{"threadId": "$launched.threadId", "url": ...}`).
+  - `dispatch`: renders the `WORKFLOW.md` prompt inline and emits `t3_thread_launch` (with `workspaceStrategy` and optional `baseRef`, `modelSelection`, and `projectId`) followed by `link_issue` (`{"threadId": "$launched.threadId", "url": ...}` plus optional `projectId`).
   - `resume`: emits `t3_thread_send` (`mode: "queue"`) instructing the Run to claim `In Progress` before editing code and move to `In Review` afterward.
   - `release`: emits `t3_thread_organize` (`action: "archive"`).
   - `report`: emits `tool_calls: []` for operator Inbox reporting (`thread_error`, `missing_thread_for_resume`, `orphan_thread_error`, `dispatch_thread_idle`, `resume_unclaimed`).

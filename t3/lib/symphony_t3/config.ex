@@ -10,6 +10,8 @@ defmodule SymphonyT3.Config do
   @allowed_t3_keys [
     "repository",
     "project_id",
+    "t3_project_id",
+    "assignees",
     "status_field",
     "status_field_id",
     "endpoint",
@@ -48,6 +50,8 @@ defmodule SymphonyT3.Config do
     :owner,
     :repo,
     :project_id,
+    :t3_project_id,
+    :assignees,
     :status_field,
     :status_field_id,
     :endpoint,
@@ -64,6 +68,8 @@ defmodule SymphonyT3.Config do
           owner: String.t(),
           repo: String.t(),
           project_id: String.t(),
+          t3_project_id: String.t() | nil,
+          assignees: [String.t()] | nil,
           status_field: String.t(),
           status_field_id: String.t() | nil,
           endpoint: String.t(),
@@ -80,6 +86,8 @@ defmodule SymphonyT3.Config do
     with :ok <- reject_unknown_keys(t3, @allowed_t3_keys, "t3"),
          {:ok, {repository, owner, repo}} <- parse_repository(Map.get(t3, "repository")),
          {:ok, project_id} <- parse_required_string(Map.get(t3, "project_id"), "t3.project_id"),
+         {:ok, t3_project_id} <- parse_optional_string(Map.get(t3, "t3_project_id"), "t3.t3_project_id"),
+         {:ok, assignees} <- parse_assignees(Map.get(t3, "assignees")),
          {:ok, status_field} <-
            parse_defaulted_string(Map.get(t3, "status_field"), @default_status_field, "t3.status_field"),
          {:ok, status_field_id} <- parse_optional_string(Map.get(t3, "status_field_id"), "t3.status_field_id"),
@@ -95,6 +103,8 @@ defmodule SymphonyT3.Config do
          owner: owner,
          repo: repo,
          project_id: project_id,
+         t3_project_id: t3_project_id,
+         assignees: assignees,
          status_field: status_field,
          status_field_id: status_field_id,
          endpoint: endpoint,
@@ -137,6 +147,15 @@ defmodule SymphonyT3.Config do
 
   def state_role(%__MODULE__{}, nil), do: :error
 
+  @spec matches_assignees?(t(), [String.t()]) :: boolean()
+  def matches_assignees?(%__MODULE__{assignees: nil}, issue_assignees) when is_list(issue_assignees), do: true
+
+  def matches_assignees?(%__MODULE__{assignees: allowed}, issue_assignees)
+      when is_list(allowed) and is_list(issue_assignees) do
+    allowed_set = MapSet.new(allowed, &normalize_key/1)
+    Enum.any?(issue_assignees, &MapSet.member?(allowed_set, normalize_key(&1)))
+  end
+
   defp parse_repository(raw) when is_binary(raw) do
     if String.match?(raw, ~r/\s/) do
       {:error, :invalid_config, "t3.repository must be owner/repo without whitespace", %{field: "t3.repository"}}
@@ -178,6 +197,28 @@ defmodule SymphonyT3.Config do
 
   defp parse_optional_string(nil, _field), do: {:ok, nil}
   defp parse_optional_string(value, field), do: parse_required_string(value, field)
+
+  defp parse_assignees(nil), do: {:ok, nil}
+
+  defp parse_assignees(raw) when is_list(raw) and raw != [] do
+    if Enum.all?(raw, &valid_assignee_login?/1) do
+      {:ok, Enum.uniq_by(raw, &String.downcase/1)}
+    else
+      {:error, :invalid_config, "t3.assignees must contain non-empty GitHub logins without whitespace",
+       %{field: "t3.assignees"}}
+    end
+  end
+
+  defp parse_assignees(_) do
+    {:error, :invalid_config, "t3.assignees must be a non-empty list of GitHub logins without whitespace",
+     %{field: "t3.assignees"}}
+  end
+
+  defp valid_assignee_login?(item) when is_binary(item) do
+    item != "" and not String.match?(item, ~r/\s/)
+  end
+
+  defp valid_assignee_login?(_), do: false
 
   defp reject_unknown_keys(map, allowed, scope) do
     unknown =

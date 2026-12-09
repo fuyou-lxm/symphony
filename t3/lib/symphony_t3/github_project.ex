@@ -77,6 +77,11 @@ defmodule SymphonyT3.GitHubProject do
                 repository {
                   nameWithOwner
                 }
+                assignees(first: 20) {
+                  nodes {
+                    login
+                  }
+                }
                 labels(first: 100) {
                   pageInfo {
                     hasNextPage
@@ -109,6 +114,11 @@ defmodule SymphonyT3.GitHubProject do
         updatedAt
         repository {
           nameWithOwner
+        }
+        assignees(first: 20) {
+          nodes {
+            login
+          }
         }
         labels(first: 100) {
           pageInfo {
@@ -176,6 +186,8 @@ defmodule SymphonyT3.GitHubProject do
        %{
          project_id: project.id,
          project_title: project.title,
+         t3_project_id: config.t3_project_id,
+         assignees: config.assignees,
          status_field_id: field["id"],
          status_field_name: field["name"],
          options: options,
@@ -455,12 +467,26 @@ defmodule SymphonyT3.GitHubProject do
       status_updated_at: status_updated_at,
       issue_state: issue_node["state"],
       state_reason: issue_node["stateReason"],
+      assignees: extract_assignees(issue_node),
       labels: labels,
       project_item_id: project_item["id"],
       created_at: issue_node["createdAt"],
       updated_at: issue_node["updatedAt"]
     }
   end
+
+  defp extract_assignees(issue_node) do
+    issue_node
+    |> get_in(["assignees", "nodes"])
+    |> List.wrap()
+    |> Enum.filter(&is_map/1)
+    |> Enum.map(&Map.get(&1, "login"))
+    |> Enum.filter(&non_empty_login?/1)
+    |> Enum.map(&String.trim/1)
+  end
+
+  defp non_empty_login?(login) when is_binary(login), do: String.trim(login) != ""
+  defp non_empty_login?(_), do: false
 
   defp extract_status(project_item, resolved_field) do
     expected_id = resolved_field["id"]
