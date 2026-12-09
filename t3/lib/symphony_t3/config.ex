@@ -215,7 +215,7 @@ defmodule SymphonyT3.Config do
   end
 
   defp valid_assignee_login?(item) when is_binary(item) do
-    item != "" and not String.match?(item, ~r/\s/)
+    item != "" and not String.match?(item, ~r/\s/u)
   end
 
   defp valid_assignee_login?(_), do: false

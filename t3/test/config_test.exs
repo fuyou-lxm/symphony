@@ -145,6 +145,7 @@ defmodule SymphonyT3.ConfigTest do
           ["fuyou-lxm "],
           ["two words"],
           ["fuyou\nlxm"],
+          ["\u00A0"],
           ["fuyou-lxm", 42],
           [nil]
         ] do
@@ -158,7 +159,9 @@ defmodule SymphonyT3.ConfigTest do
     assert filtered_cfg.assignees == ["fuyou-lxm", "RoadRay1999"]
     refute Config.matches_assignees?(filtered_cfg, [])
     refute Config.matches_assignees?(filtered_cfg, ["someone-else"])
+    refute Config.matches_assignees?(filtered_cfg, ["   "])
     assert Config.matches_assignees?(filtered_cfg, ["FUYOU-LXM"])
+    assert Config.matches_assignees?(filtered_cfg, ["  FUYOU-LXM  "])
     assert Config.matches_assignees?(filtered_cfg, ["someone-else", "roadray1999"])
   end
 
