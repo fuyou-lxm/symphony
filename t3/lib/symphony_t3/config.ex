@@ -1,0 +1,256 @@
+defmodule SymphonyT3.Config do
+  @moduledoc """
+  Parses and validates the `t3` front-matter configuration from `WORKFLOW.md`.
+  """
+
+  @default_status_field "Status"
+  @default_endpoint "https://api.github.com/graphql"
+  @default_max_concurrent_agents 1
+  @state_categories [:dispatch, :in_progress, :resume, :hold, :terminal]
+
+  @type role :: :dispatch | :in_progress | :resume | :hold | :terminal
+
+  @type states_map :: %{
+          dispatch: [String.t()],
+          in_progress: [String.t()],
+          resume: [String.t()],
+          hold: [String.t()],
+          terminal: [String.t()]
+        }
+
+  @enforce_keys [
+    :repository,
+    :owner,
+    :repo,
+    :project_id,
+    :status_field,
+    :endpoint,
+    :max_concurrent_agents,
+    :states,
+    :state_roles
+  ]
+  defstruct [
+    :repository,
+    :owner,
+    :repo,
+    :project_id,
+    :status_field,
+    :status_field_id,
+    :endpoint,
+    :token_env,
+    :max_concurrent_agents,
+    :states,
+    :state_roles
+  ]
+
+  @type t :: %__MODULE__{
+          repository: String.t(),
+          owner: String.t(),
+          repo: String.t(),
+          project_id: String.t(),
+          status_field: String.t(),
+          status_field_id: String.t() | nil,
+          endpoint: String.t(),
+          token_env: String.t() | nil,
+          max_concurrent_agents: pos_integer(),
+          states: states_map(),
+          state_roles: %{String.t() => {role(), String.t()}}
+        }
+
+  @spec from_workflow(term()) :: {:ok, t()} | {:error, :invalid_config, String.t(), map()}
+  def from_workflow(%{"t3" => t3}) when is_map(t3) do
+    with {:ok, {repository, owner, repo}} <- parse_repository(Map.get(t3, "repository")),
+         {:ok, project_id} <- parse_required_string(Map.get(t3, "project_id"), "t3.project_id"),
+         {:ok, status_field} <-
+           parse_defaulted_string(Map.get(t3, "status_field"), @default_status_field, "t3.status_field"),
+         {:ok, status_field_id} <- parse_optional_string(Map.get(t3, "status_field_id"), "t3.status_field_id"),
+         {:ok, endpoint} <- parse_defaulted_string(Map.get(t3, "endpoint"), @default_endpoint, "t3.endpoint"),
+         {:ok, token_env} <- parse_optional_string(Map.get(t3, "token_env"), "t3.token_env"),
+         {:ok, max_concurrent_agents} <- parse_max_concurrent_agents(Map.get(t3, "max_concurrent_agents")),
+         {:ok, {states, state_roles}} <- parse_states(t3) do
+      {:ok,
+       %__MODULE__{
+         repository: repository,
+         owner: owner,
+         repo: repo,
+         project_id: project_id,
+         status_field: status_field,
+         status_field_id: status_field_id,
+         endpoint: endpoint,
+         token_env: token_env,
+         max_concurrent_agents: max_concurrent_agents,
+         states: states,
+         state_roles: state_roles
+       }}
+    end
+  end
+
+  def from_workflow(_) do
+    {:error, :invalid_config, "Workflow front matter must include a t3 configuration map", %{field: "t3"}}
+  end
+
+  @spec resolve_token(t()) :: {:ok, String.t()} | {:error, :missing_token}
+  def resolve_token(%__MODULE__{token_env: token_env}) do
+    env_names = if is_binary(token_env), do: [token_env], else: ["GITHUB_TOKEN", "GH_TOKEN"]
+    Enum.find_value(env_names, {:error, :missing_token}, &non_empty_env_token/1)
+  end
+
+  defp non_empty_env_token(env_name) do
+    case System.get_env(env_name) do
+      value when is_binary(value) ->
+        trimmed = String.trim(value)
+        if trimmed != "", do: {:ok, trimmed}
+
+      nil ->
+        nil
+    end
+  end
+
+  @spec state_role(t(), String.t() | nil) :: {:ok, {role(), String.t()}} | :error
+  def state_role(%__MODULE__{state_roles: state_roles}, state_name) when is_binary(state_name) do
+    key = normalize_key(state_name)
+    Map.fetch(state_roles, key)
+  end
+
+  def state_role(%__MODULE__{}, nil), do: :error
+
+  defp parse_repository(raw) when is_binary(raw) do
+    if String.match?(raw, ~r/\s/) do
+      {:error, :invalid_config, "t3.repository must be owner/repo without whitespace", %{field: "t3.repository"}}
+    else
+      split_repository_segments(raw)
+    end
+  end
+
+  defp parse_repository(_) do
+    {:error, :invalid_config, "t3.repository must be a non-empty owner/repo string", %{field: "t3.repository"}}
+  end
+
+  defp split_repository_segments(raw) do
+    case String.split(raw, "/") do
+      [owner, repo] when owner != "" and repo != "" ->
+        {:ok, {"#{owner}/#{repo}", owner, repo}}
+
+      _ ->
+        {:error, :invalid_config, "t3.repository must have exact form owner/repo", %{field: "t3.repository"}}
+    end
+  end
+
+  defp parse_required_string(value, field) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if trimmed != "" do
+      {:ok, trimmed}
+    else
+      {:error, :invalid_config, "#{field} must be a non-empty string", %{field: field}}
+    end
+  end
+
+  defp parse_required_string(_, field) do
+    {:error, :invalid_config, "#{field} must be a non-empty string", %{field: field}}
+  end
+
+  defp parse_defaulted_string(nil, default, _field), do: {:ok, default}
+  defp parse_defaulted_string(value, _default, field), do: parse_required_string(value, field)
+
+  defp parse_optional_string(nil, _field), do: {:ok, nil}
+  defp parse_optional_string(value, field), do: parse_required_string(value, field)
+
+  defp parse_max_concurrent_agents(nil), do: {:ok, @default_max_concurrent_agents}
+
+  defp parse_max_concurrent_agents(value) when is_integer(value) and value > 0 do
+    {:ok, value}
+  end
+
+  defp parse_max_concurrent_agents(_) do
+    {:error, :invalid_config, "t3.max_concurrent_agents must be a positive integer",
+     %{field: "t3.max_concurrent_agents"}}
+  end
+
+  defp parse_states(t3) do
+    with {:ok, source} <- extract_states_source(t3),
+         {:ok, parsed_lists} <- parse_all_state_lists(source),
+         :ok <- ensure_non_empty_dispatch(parsed_lists),
+         {:ok, state_roles} <- build_state_roles(parsed_lists) do
+      {:ok, {Map.new(parsed_lists), state_roles}}
+    end
+  end
+
+  defp extract_states_source(t3) do
+    if Map.has_key?(t3, "states") do
+      case Map.get(t3, "states") do
+        states when is_map(states) -> {:ok, states}
+        _ -> {:error, :invalid_config, "t3.states must be a map", %{field: "t3.states"}}
+      end
+    else
+      {:ok, t3}
+    end
+  end
+
+  defp parse_all_state_lists(source) do
+    @state_categories
+    |> Enum.reduce_while({:ok, []}, fn role, {:ok, acc} ->
+      key = Atom.to_string(role)
+      raw_list = Map.get(source, key, [])
+
+      case parse_state_list(raw_list, "t3.states.#{key}") do
+        {:ok, list} -> {:cont, {:ok, [{role, list} | acc]}}
+        {:error, _, _, _} = err -> {:halt, err}
+      end
+    end)
+    |> finalize_reversed_list()
+  end
+
+  defp finalize_reversed_list({:ok, list}), do: {:ok, Enum.reverse(list)}
+  defp finalize_reversed_list(error), do: error
+
+  defp parse_state_list(raw_list, field) when is_list(raw_list) do
+    raw_list
+    |> Enum.reduce_while({:ok, []}, fn item, {:ok, acc} ->
+      case parse_required_string(item, field) do
+        {:ok, cleaned} -> {:cont, {:ok, [cleaned | acc]}}
+        {:error, _, _, _} = err -> {:halt, err}
+      end
+    end)
+    |> finalize_reversed_list()
+  end
+
+  defp parse_state_list(_, field) do
+    {:error, :invalid_config, "#{field} must be a list of non-empty strings", %{field: field}}
+  end
+
+  defp ensure_non_empty_dispatch(parsed_lists) do
+    case Keyword.fetch!(parsed_lists, :dispatch) do
+      [] ->
+        {:error, :invalid_config, "t3.states.dispatch must contain at least one state", %{field: "t3.states.dispatch"}}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp build_state_roles(parsed_lists) do
+    entries =
+      for {role, states} <- parsed_lists,
+          state <- states do
+        {role, state}
+      end
+
+    Enum.reduce_while(entries, {:ok, %{}}, fn {role, state}, {:ok, acc} ->
+      key = normalize_key(state)
+
+      if Map.has_key?(acc, key) do
+        {:halt,
+         {:error, :invalid_config, "Overlapping or duplicate state name #{inspect(state)} across categories",
+          %{state: state}}}
+      else
+        {:cont, {:ok, Map.put(acc, key, {role, state})}}
+      end
+    end)
+  end
+
+  defp normalize_key(value) do
+    trimmed = String.trim(value)
+    String.downcase(trimmed)
+  end
+end
