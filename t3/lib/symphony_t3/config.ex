@@ -14,10 +14,13 @@ defmodule SymphonyT3.Config do
     "status_field_id",
     "endpoint",
     "token_env",
+    "base_ref",
+    "model_selection",
     "max_concurrent_agents",
     "states"
   ]
   @allowed_state_keys ["dispatch", "in_progress", "resume", "hold", "terminal"]
+  @allowed_model_selection_keys ["model", "provider", "instance_id", "instanceId", "options"]
 
   @type role :: :dispatch | :in_progress | :resume | :hold | :terminal
 
@@ -49,6 +52,8 @@ defmodule SymphonyT3.Config do
     :status_field_id,
     :endpoint,
     :token_env,
+    :base_ref,
+    :model_selection,
     :max_concurrent_agents,
     :states,
     :state_roles
@@ -63,6 +68,8 @@ defmodule SymphonyT3.Config do
           status_field_id: String.t() | nil,
           endpoint: String.t(),
           token_env: String.t() | nil,
+          base_ref: String.t() | nil,
+          model_selection: map() | nil,
           max_concurrent_agents: pos_integer(),
           states: states_map(),
           state_roles: %{String.t() => {role(), String.t()}}
@@ -78,6 +85,8 @@ defmodule SymphonyT3.Config do
          {:ok, status_field_id} <- parse_optional_string(Map.get(t3, "status_field_id"), "t3.status_field_id"),
          {:ok, endpoint} <- parse_endpoint(Map.get(t3, "endpoint")),
          {:ok, token_env} <- parse_optional_string(Map.get(t3, "token_env"), "t3.token_env"),
+         {:ok, base_ref} <- parse_base_ref(Map.get(t3, "base_ref")),
+         {:ok, model_selection} <- parse_model_selection(Map.get(t3, "model_selection")),
          {:ok, max_concurrent_agents} <- parse_max_concurrent_agents(Map.get(t3, "max_concurrent_agents")),
          {:ok, {states, state_roles}} <- parse_states(t3) do
       {:ok,
@@ -90,6 +99,8 @@ defmodule SymphonyT3.Config do
          status_field_id: status_field_id,
          endpoint: endpoint,
          token_env: token_env,
+         base_ref: base_ref,
+         model_selection: model_selection,
          max_concurrent_agents: max_concurrent_agents,
          states: states,
          state_roles: state_roles
@@ -196,6 +207,67 @@ defmodule SymphonyT3.Config do
       end
     end
   end
+
+  defp parse_base_ref(nil), do: {:ok, nil}
+
+  defp parse_base_ref(raw) when is_binary(raw) do
+    if raw != "" and not String.match?(raw, ~r/\s/) do
+      {:ok, raw}
+    else
+      {:error, :invalid_config, "t3.base_ref must be a non-empty string without whitespace", %{field: "t3.base_ref"}}
+    end
+  end
+
+  defp parse_base_ref(_) do
+    {:error, :invalid_config, "t3.base_ref must be a non-empty string without whitespace", %{field: "t3.base_ref"}}
+  end
+
+  defp parse_model_selection(nil), do: {:ok, nil}
+
+  defp parse_model_selection(raw) when is_map(raw) do
+    with :ok <- reject_unknown_keys(raw, @allowed_model_selection_keys, "t3.model_selection"),
+         {:ok, model} <- parse_required_string(Map.get(raw, "model"), "t3.model_selection.model"),
+         {:ok, provider} <- parse_optional_string(Map.get(raw, "provider"), "t3.model_selection.provider"),
+         {:ok, instance_id} <- parse_model_instance_id(raw),
+         {:ok, options} <- parse_model_options(Map.get(raw, "options")) do
+      {:ok, build_model_selection(model, provider, instance_id, options)}
+    end
+  end
+
+  defp parse_model_selection(_) do
+    {:error, :invalid_config, "t3.model_selection must be a map", %{field: "t3.model_selection"}}
+  end
+
+  defp parse_model_instance_id(raw) do
+    cond do
+      Map.has_key?(raw, "instance_id") and Map.has_key?(raw, "instanceId") ->
+        {:error, :invalid_config, "t3.model_selection cannot specify both instance_id and instanceId",
+         %{field: "t3.model_selection"}}
+
+      Map.has_key?(raw, "instanceId") ->
+        parse_optional_string(Map.get(raw, "instanceId"), "t3.model_selection.instanceId")
+
+      true ->
+        parse_optional_string(Map.get(raw, "instance_id"), "t3.model_selection.instance_id")
+    end
+  end
+
+  defp parse_model_options(nil), do: {:ok, nil}
+  defp parse_model_options(options) when is_map(options), do: {:ok, options}
+
+  defp parse_model_options(_) do
+    {:error, :invalid_config, "t3.model_selection.options must be a map", %{field: "t3.model_selection.options"}}
+  end
+
+  defp build_model_selection(model, provider, instance_id, options) do
+    %{"model" => model}
+    |> maybe_put_entry("provider", provider)
+    |> maybe_put_entry("instanceId", instance_id)
+    |> maybe_put_entry("options", options)
+  end
+
+  defp maybe_put_entry(map, _key, nil), do: map
+  defp maybe_put_entry(map, key, value), do: Map.put(map, key, value)
 
   defp parse_max_concurrent_agents(nil), do: {:ok, @default_max_concurrent_agents}
 

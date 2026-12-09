@@ -10,18 +10,28 @@ defmodule SymphonyT3.AssetsTest do
     assert skill_meta["name"] == "symphony-orchestrator"
     assert is_binary(skill_meta["description"]) and skill_meta["description"] != ""
     assert String.contains?(skill_body, "includeSubagents: false")
+    assert String.contains?(skill_body, ~s(titleContains: "[owner/repo#"))
+    assert String.contains?(skill_body, "currentThreadId")
     assert String.contains?(skill_body, "`projectId`")
     assert String.contains?(skill_body, "`running`, `waiting` become `running`")
-    assert String.contains?(skill_body, "`message`")
+    assert String.contains?(skill_body, "plan --threads -")
+    assert String.contains?(skill_body, "`action.tool_calls`")
+    assert String.contains?(skill_body, ~s("$launched.threadId"))
     assert String.contains?(skill_body, ~s({"type": "worktree"))
-    assert String.contains?(skill_body, "`threadId`")
     assert String.contains?(skill_body, ~s(`action: "archive"`))
-    assert String.contains?(skill_body, "--to \"In Progress\"")
+    assert String.contains?(skill_body, "resume_unclaimed")
+
+    assert String.contains?(
+             skill_body,
+             ~s[schedule_task(type: "interval", bindToCurrentThread: true, freshSession: true)]
+           )
 
     template_path = Path.expand("../priv/agent/templates/WORKFLOW.poweragent.md", __DIR__)
     assert {:ok, %{config: front_matter}} = Core.load_workflow(template_path)
     assert {:ok, config} = Config.from_workflow(front_matter)
     assert config.repository == "fuyou-lxm/PowerAgent"
+    assert config.base_ref == "origin/master"
+    assert config.model_selection == nil
     assert config.max_concurrent_agents == 3
     assert config.states.dispatch == ["Todo"]
     assert config.states.in_progress == ["In Progress"]
@@ -47,8 +57,18 @@ defmodule SymphonyT3.AssetsTest do
     }
 
     assert {:ok, rendered} = Core.render_prompt(issue, attempt: 2)
+
+    for section <- ["BRIEF FOR:", "ROLE", "GOAL", "CONTEXT", "DONE WHEN", "DO NOT", "RETURN"] do
+      assert String.contains?(rendered, section)
+    end
+
     assert String.contains?(rendered, ".agents/skills/lead/SKILL.md")
     assert String.contains?(rendered, "https://github.com/fuyou-lxm/PowerAgent/issues/9")
+    assert String.contains?(rendered, "Backlog -> Todo")
+    assert String.contains?(rendered, "In Review -> Test")
+    assert String.contains?(rendered, "Test -> Done")
+    assert String.contains?(rendered, "gh project item-edit")
+    assert String.contains?(rendered, "machine-profile.md")
     assert String.contains?(rendered, "symphony-t3")
   end
 end

@@ -678,7 +678,28 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
              GitHubProject.set_status(ctx.config, "Acme/PowerAgent#10", "In Progress", "In Review")
   end
 
-  test "plan command computes deterministic actions end-to-end and prompt renders with attempt", ctx do
+  defp with_group_leader(gl_pid, fun) do
+    orig_gl = Process.group_leader()
+    Process.group_leader(self(), gl_pid)
+
+    try do
+      fun.()
+    after
+      Process.group_leader(self(), orig_gl)
+    end
+  end
+
+  defp spawn_failing_io_leader(reason) do
+    spawn_link(fn ->
+      receive do
+        {:io_request, from, reply_as, _request} ->
+          send(from, {:io_reply, reply_as, {:error, reason}})
+      end
+    end)
+  end
+
+  test "plan command computes deterministic actions with tool_calls, supports --threads -, and prompt renders with attempt",
+       ctx do
     threads_path = Path.join(ctx.dir, "threads.json")
 
     File.write!(
@@ -691,17 +712,94 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     assert {:ok, plan} = CLI.evaluate(["--workflow", ctx.workflow_path, "plan", "--threads", threads_path])
 
+    expected_prompt =
+      "Execute lead skill for https://github.com/Acme/PowerAgent/issues/10 (Acme/PowerAgent#10) attempt="
+
     assert plan.actions == [
-             %{action: "release", issue_ref: "Acme/PowerAgent#30", thread_id: "t-30", reason: "issue_closed"},
+             %{
+               action: "release",
+               issue_ref: "Acme/PowerAgent#30",
+               thread_id: "t-30",
+               reason: "issue_closed",
+               tool_calls: [
+                 %{tool: "t3_thread_organize", arguments: %{"threadId" => "t-30", "action" => "archive"}}
+               ]
+             },
              %{
                action: "dispatch",
                issue_ref: "Acme/PowerAgent#10",
                title: "[Acme/PowerAgent#10] Implement V3",
                url: "https://github.com/Acme/PowerAgent/issues/10",
                status: "Todo",
-               client_request_id: "Acme/PowerAgent#10:2026-12-09T03:00:00Z"
+               client_request_id: "Acme/PowerAgent#10:2026-12-09T03:00:00Z",
+               tool_calls: [
+                 %{
+                   tool: "t3_thread_launch",
+                   arguments: %{
+                     "title" => "[Acme/PowerAgent#10] Implement V3",
+                     "message" => expected_prompt,
+                     "workspaceStrategy" => %{"type" => "worktree", "startFromOrigin" => true},
+                     "clientRequestId" => "Acme/PowerAgent#10:2026-12-09T03:00:00Z"
+                   }
+                 },
+                 %{
+                   tool: "link_issue",
+                   arguments: %{
+                     "threadId" => "$launched.threadId",
+                     "url" => "https://github.com/Acme/PowerAgent/issues/10"
+                   }
+                 }
+               ]
              }
            ]
+
+    stdin_payload =
+      Jason.encode!(%{
+        "currentThreadId" => "t-orch",
+        "threads" => [
+          %{
+            "threadId" => "t-orch",
+            "status" => "running",
+            "title" => "[Acme/PowerAgent#10] Should skip self",
+            "updatedAt" => "2026-12-09T10:00:00Z"
+          },
+          %{
+            "threadId" => "t-20",
+            "status" => "waiting",
+            "title" => "[Acme/PowerAgent#20] Running",
+            "updatedAt" => "2026-12-09T10:00:00Z"
+          }
+        ]
+      })
+
+    {:ok, stdin_io} = StringIO.open(stdin_payload)
+
+    stdin_plan =
+      with_group_leader(stdin_io, fn ->
+        CLI.evaluate(["--workflow", ctx.workflow_path, "plan", "--threads", "-"])
+      end)
+
+    StringIO.close(stdin_io)
+    assert {:ok, %{actions: [%{action: "dispatch", issue_ref: "Acme/PowerAgent#10", tool_calls: [_, _]}]}} = stdin_plan
+
+    {:ok, eof_io} = StringIO.open("")
+
+    eof_result =
+      with_group_leader(eof_io, fn ->
+        CLI.evaluate(["--workflow", ctx.workflow_path, "plan", "--threads", "-"])
+      end)
+
+    StringIO.close(eof_io)
+    assert {:error, :invalid_threads, _, %{path: "-"}} = eof_result
+
+    err_leader = spawn_failing_io_leader(:ebadf)
+
+    err_result =
+      with_group_leader(err_leader, fn ->
+        CLI.evaluate(["--workflow", ctx.workflow_path, "plan", "--threads", "-"])
+      end)
+
+    assert {:error, :invalid_threads, _, %{path: "-"}} = err_result
 
     assert {:ok, %{ref: "Acme/PowerAgent#10", attempt: nil, prompt: prompt_first}} =
              CLI.evaluate(["--workflow", ctx.workflow_path, "prompt", "Acme/PowerAgent#10"])
@@ -716,7 +814,8 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
   test "CLI validates usage, invalid workflows, invalid threads files, prompt template errors, logger, rescue, and exit codes",
        ctx do
-    assert {:ok, %{name: "symphony-t3"}} = CLI.evaluate(["--help"])
+    assert {:ok, %{name: "symphony-t3", commands: commands}} = CLI.evaluate(["--help"])
+    assert "plan --threads <path|->" in commands
     assert {:ok, %{name: "symphony-t3"}} = CLI.evaluate(["-h"])
     assert {:ok, {:ok, %{config: %{type: :standard_error}}}} = {:ok, :logger.get_handler_config(:default)}
 
@@ -829,6 +928,15 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     assert {:error, :invalid_config, _, _} =
              CLI.evaluate(["--workflow", bad_liquid_wf, "prompt", "Acme/PowerAgent#10"])
+
+    empty_threads = Path.join(ctx.dir, "empty_threads.json")
+    File.write!(empty_threads, "[]")
+
+    assert {:error, :invalid_config, _, _} =
+             CLI.evaluate(["--workflow", bad_liquid_wf, "plan", "--threads", empty_threads])
+
+    assert {:error, :invalid_config, _, _} =
+             CLI.evaluate(["--workflow", empty_prompt_wf, "plan", "--threads", empty_threads])
 
     ephemeral_wf = Path.join(ctx.dir, "ephemeral.md")
     File.write!(ephemeral_wf, workflow_markdown(ctx.endpoint))

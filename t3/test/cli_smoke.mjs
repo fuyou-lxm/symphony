@@ -152,6 +152,7 @@ const dir = await mkdtemp(join(tmpdir(), 'symphony-t3-smoke-'));
 
 try {
   const workflowPath = join(dir, 'WORKFLOW.md');
+  const badPromptWorkflowPath = join(dir, 'BAD_PROMPT.md');
   const threadsPath = join(dir, 'threads.json');
 
   await writeFile(
@@ -161,6 +162,13 @@ t3:
   repository: Acme/PowerAgent
   project_id: ${PROJECT_ID}
   endpoint: ${endpoint}
+  base_ref: origin/master
+  model_selection:
+    provider: codex
+    model: gpt-5.4
+    instance_id: inst-smoke
+    options:
+      reasoningEffort: high
   max_concurrent_agents: 2
   states:
     dispatch: [Todo]
@@ -173,7 +181,21 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
 `
   );
 
-  async function runCli(args) {
+  await writeFile(
+    badPromptWorkflowPath,
+    `---
+t3:
+  repository: Acme/PowerAgent
+  project_id: ${PROJECT_ID}
+  endpoint: ${endpoint}
+  states:
+    dispatch: [Todo]
+---
+Broken {{ missing_var }}
+`
+  );
+
+  async function runCli(args, stdinText) {
     const child = spawn('./symphony-t3', args, {
       env: {
         ...process.env,
@@ -181,6 +203,10 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
         ERL_FLAGS: '+S 2:2',
       },
     });
+
+    if (stdinText !== undefined) {
+      child.stdin.end(stdinText);
+    }
 
     let stdout = '';
     let stderr = '';
@@ -204,6 +230,7 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
   const help = await runCli(['-h']);
   assert.equal(help.code, 0);
   assert.equal(help.body.ok, true);
+  assert.ok(help.body.data.commands.includes('plan --threads <path|->'));
 
   const doctor = await runCli([`--workflow=${workflowPath}`, 'doctor']);
   assert.equal(doctor.code, 0);
@@ -230,22 +257,88 @@ Run lead skill on {{ issue.url }} ({{ issue.identifier }}) attempt={{ attempt }}
     [1, 2, 3]
   );
 
-  await writeFile(
-    threadsPath,
-    JSON.stringify([
-      { thread_id: 'thread-2', status: 'completed', title: '[Acme/PowerAgent#2] Rework PR' },
-      { thread_id: 'thread-3', status: 'idle', issue_ref: 'https://github.com/Acme/PowerAgent/issues/3' },
-    ])
-  );
+  const nativeThreadList = JSON.stringify({
+    currentThreadId: 'thread-orchestrator',
+    threads: [
+      {
+        threadId: 'thread-orchestrator',
+        status: 'running',
+        title: '[Acme/PowerAgent#1] Orchestrator self',
+        updatedAt: '2026-12-09T07:00:00.000Z',
+      },
+      {
+        threadId: 'thread-2',
+        status: 'completed',
+        title: '[Acme/PowerAgent#2] Rework PR',
+        updatedAt: '2026-12-09T04:30:00.000Z',
+      },
+      {
+        threadId: 'thread-3',
+        status: 'idle',
+        issueRef: 'https://github.com/Acme/PowerAgent/issues/3',
+        updatedAt: '2026-12-09T05:00:00.000Z',
+      },
+    ],
+  });
 
-  const plan1 = await runCli(['--workflow', workflowPath, 'plan', '--threads', threadsPath]);
+  const plan1 = await runCli(['--workflow', workflowPath, 'plan', '--threads', '-'], nativeThreadList);
   assert.equal(plan1.code, 0);
   assert.deepEqual(
     plan1.body.data.actions.map((a) => `${a.action}:${a.issue_ref}`),
     ['release:Acme/PowerAgent#3', 'resume:Acme/PowerAgent#2', 'dispatch:Acme/PowerAgent#1']
   );
+  assert.deepEqual(plan1.body.data.actions[0].tool_calls, [
+    { tool: 't3_thread_organize', arguments: { threadId: 'thread-3', action: 'archive' } },
+  ]);
   assert.equal(plan1.body.data.actions[1].client_request_id, 'resume:Acme/PowerAgent#2:2026-12-09T05:00:00Z');
+  assert.equal(plan1.body.data.actions[1].tool_calls[0].tool, 't3_thread_send');
   assert.equal(plan1.body.data.actions[2].client_request_id, 'Acme/PowerAgent#1:2026-12-09T04:00:00Z');
+  assert.equal(plan1.body.data.actions[2].tool_calls[0].tool, 't3_thread_launch');
+  assert.match(plan1.body.data.actions[2].tool_calls[0].arguments.message, /Acme\/PowerAgent#1/);
+  assert.deepEqual(plan1.body.data.actions[2].tool_calls[0].arguments.workspaceStrategy, {
+    type: 'worktree',
+    startFromOrigin: true,
+    baseRef: 'origin/master',
+  });
+  assert.deepEqual(plan1.body.data.actions[2].tool_calls[0].arguments.modelSelection, {
+    provider: 'codex',
+    model: 'gpt-5.4',
+    instanceId: 'inst-smoke',
+    options: { reasoningEffort: 'high' },
+  });
+  assert.deepEqual(plan1.body.data.actions[2].tool_calls[1], {
+    tool: 'link_issue',
+    arguments: { threadId: '$launched.threadId', url: 'https://github.com/Acme/PowerAgent/issues/1' },
+  });
+
+  const unclaimedPayload = JSON.stringify({
+    currentThreadId: 'thread-orchestrator',
+    threads: [
+      {
+        threadId: 'thread-2',
+        status: 'idle',
+        title: '[Acme/PowerAgent#2] Rework PR',
+        updatedAt: '2026-12-09T05:30:00.000Z',
+      },
+      {
+        threadId: 'thread-3',
+        status: 'archived',
+        issueRef: 'Acme/PowerAgent#3',
+      },
+    ],
+  });
+
+  const planUnclaimed = await runCli(['--workflow', workflowPath, 'plan', '--threads', '-'], unclaimedPayload);
+  assert.equal(planUnclaimed.code, 0);
+  assert.deepEqual(
+    planUnclaimed.body.data.actions.map((a) => `${a.action}:${a.issue_ref}:${a.reason ?? ''}`),
+    ['report:Acme/PowerAgent#2:resume_unclaimed', 'dispatch:Acme/PowerAgent#1:']
+  );
+  assert.deepEqual(planUnclaimed.body.data.actions[0].tool_calls, []);
+
+  const badPromptPlan = await runCli(['--workflow', badPromptWorkflowPath, 'plan', '--threads', '-'], '[]');
+  assert.equal(badPromptPlan.code, 2);
+  assert.equal(badPromptPlan.body.error.code, 'invalid_config');
 
   const prompt1 = await runCli(['--workflow', workflowPath, 'prompt', 'Acme/PowerAgent#1']);
   assert.equal(prompt1.code, 0);

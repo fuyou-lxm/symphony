@@ -29,6 +29,8 @@ defmodule SymphonyT3.ConfigTest do
     assert config.status_field_id == nil
     assert config.endpoint == "https://api.github.com/graphql"
     assert config.token_env == nil
+    assert config.base_ref == nil
+    assert config.model_selection == nil
     assert config.max_concurrent_agents == 1
 
     assert {:ok, {:dispatch, "Todo"}} = Config.state_role(config, "  todo ")
@@ -40,7 +42,7 @@ defmodule SymphonyT3.ConfigTest do
     assert :error = Config.state_role(config, nil)
   end
 
-  test "parses explicit optional fields under t3" do
+  test "parses explicit optional fields under t3 including base_ref and model_selection" do
     front_matter = %{
       "t3" => %{
         "repository" => "org/repo",
@@ -49,6 +51,13 @@ defmodule SymphonyT3.ConfigTest do
         "status_field_id" => " PVTSSF_9 ",
         "endpoint" => " http://127.0.0.1:4000/graphql ",
         "token_env" => " CUSTOM_GH_TOKEN ",
+        "base_ref" => "origin/master",
+        "model_selection" => %{
+          "model" => " gpt-5.4 ",
+          "provider" => " codex ",
+          "instance_id" => " inst-1 ",
+          "options" => %{"reasoningEffort" => "high"}
+        },
         "max_concurrent_agents" => 4,
         "states" => %{
           "dispatch" => ["Todo"],
@@ -66,8 +75,86 @@ defmodule SymphonyT3.ConfigTest do
     assert config.status_field_id == "PVTSSF_9"
     assert config.endpoint == "http://127.0.0.1:4000/graphql"
     assert config.token_env == "CUSTOM_GH_TOKEN"
+    assert config.base_ref == "origin/master"
+
+    assert config.model_selection == %{
+             "model" => "gpt-5.4",
+             "provider" => "codex",
+             "instanceId" => "inst-1",
+             "options" => %{"reasoningEffort" => "high"}
+           }
+
     assert config.max_concurrent_agents == 4
     assert config.states == %{dispatch: ["Todo"], in_progress: ["Working"], resume: [], hold: [], terminal: ["Done"]}
+
+    assert {:ok, minimal_model_cfg} =
+             Config.from_workflow(
+               valid_front_matter(%{
+                 "base_ref" => nil,
+                 "model_selection" => %{"model" => "claude-opus-4-6", "instanceId" => " camel-inst "}
+               })
+             )
+
+    assert minimal_model_cfg.base_ref == nil
+    assert minimal_model_cfg.model_selection == %{"model" => "claude-opus-4-6", "instanceId" => "camel-inst"}
+
+    assert {:ok, model_only_cfg} =
+             Config.from_workflow(valid_front_matter(%{"model_selection" => %{"model" => "gemini-4-carbon"}}))
+
+    assert model_only_cfg.model_selection == %{"model" => "gemini-4-carbon"}
+  end
+
+  test "validates base_ref and model_selection edge cases" do
+    for bad_base_ref <- ["", "   ", " origin/master", "origin/master ", "origin/my branch", "origin/main\n", 123, %{}] do
+      assert {:error, :invalid_config, _, %{field: "t3.base_ref"}} =
+               Config.from_workflow(valid_front_matter(%{"base_ref" => bad_base_ref}))
+    end
+
+    for bad_ms <- ["gpt-5.4", 123, ["gpt-5.4"]] do
+      assert {:error, :invalid_config, _, %{field: "t3.model_selection"}} =
+               Config.from_workflow(valid_front_matter(%{"model_selection" => bad_ms}))
+    end
+
+    assert {:error, :invalid_config, _, %{field: "t3.model_selection", unknown_keys: ["extra"]}} =
+             Config.from_workflow(valid_front_matter(%{"model_selection" => %{"model" => "gpt-5.4", "extra" => 1}}))
+
+    for bad_model <- [nil, "", "   ", 42] do
+      assert {:error, :invalid_config, _, %{field: "t3.model_selection.model"}} =
+               Config.from_workflow(valid_front_matter(%{"model_selection" => %{"model" => bad_model}}))
+    end
+
+    for bad_provider <- ["", "  ", 42] do
+      assert {:error, :invalid_config, _, %{field: "t3.model_selection.provider"}} =
+               Config.from_workflow(
+                 valid_front_matter(%{"model_selection" => %{"model" => "gpt-5.4", "provider" => bad_provider}})
+               )
+    end
+
+    for bad_inst <- ["", "  ", 42] do
+      assert {:error, :invalid_config, _, %{field: "t3.model_selection.instance_id"}} =
+               Config.from_workflow(
+                 valid_front_matter(%{"model_selection" => %{"model" => "gpt-5.4", "instance_id" => bad_inst}})
+               )
+
+      assert {:error, :invalid_config, _, %{field: "t3.model_selection.instanceId"}} =
+               Config.from_workflow(
+                 valid_front_matter(%{"model_selection" => %{"model" => "gpt-5.4", "instanceId" => bad_inst}})
+               )
+    end
+
+    assert {:error, :invalid_config, _, %{field: "t3.model_selection"}} =
+             Config.from_workflow(
+               valid_front_matter(%{
+                 "model_selection" => %{"model" => "gpt-5.4", "instance_id" => "a", "instanceId" => "a"}
+               })
+             )
+
+    for bad_opts <- ["high", ["a"], 123] do
+      assert {:error, :invalid_config, _, %{field: "t3.model_selection.options"}} =
+               Config.from_workflow(
+                 valid_front_matter(%{"model_selection" => %{"model" => "gpt-5.4", "options" => bad_opts}})
+               )
+    end
   end
 
   test "validates malformed workflow and invalid fields" do

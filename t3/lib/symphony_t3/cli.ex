@@ -150,7 +150,7 @@ defmodule SymphonyT3.CLI do
          "doctor",
          "issues list [--status S1,S2] [--open | --all]",
          "issues get <ref>",
-         "plan --threads <path>",
+         "plan --threads <path|->",
          "prompt <ref> [--attempt N]",
          "issue status <ref> --from <state> --to <state>"
        ]
@@ -187,8 +187,10 @@ defmodule SymphonyT3.CLI do
   defp execute_command({:plan, threads_path}, config) do
     with {:ok, raw_threads} <- read_threads_json(threads_path),
          {:ok, threads} <- Plan.parse_threads(raw_threads, config),
-         {:ok, issues} <- GitHubProject.list_issues(config, open_only: false) do
-      {:ok, Plan.compute(issues, threads, config)}
+         {:ok, issues} <- GitHubProject.list_issues(config, open_only: false),
+         plan = Plan.compute(issues, threads, config),
+         {:ok, rendered_prompts} <- render_dispatch_prompts(plan.actions, issues) do
+      {:ok, Plan.attach_tool_calls(plan, rendered_prompts, config)}
     end
   end
 
@@ -201,6 +203,21 @@ defmodule SymphonyT3.CLI do
 
   defp execute_command({:issue_status, ref, from, to}, config) do
     GitHubProject.set_status(config, ref, from, to)
+  end
+
+  defp render_dispatch_prompts(actions, issues) do
+    issues_by_ref = Map.new(issues, &{&1.ref, &1})
+
+    actions
+    |> Enum.filter(&(&1.action == "dispatch"))
+    |> Enum.reduce_while({:ok, %{}}, fn action, {:ok, acc} ->
+      issue = Map.fetch!(issues_by_ref, action.issue_ref)
+
+      case render_issue_prompt(issue, []) do
+        {:ok, prompt} -> {:cont, {:ok, Map.put(acc, action.issue_ref, prompt)}}
+        {:error, _, _, _} = err -> {:halt, err}
+      end
+    end)
   end
 
   defp parse_issues_list_flags(args) do
@@ -249,11 +266,24 @@ defmodule SymphonyT3.CLI do
       {opts, [], []} ->
         case Keyword.get_values(opts, :threads) do
           [path] -> validate_non_empty_flag(path, "--threads")
-          _ -> {:error, :usage, "Usage: plan --threads <path>", %{}}
+          _ -> {:error, :usage, "Usage: plan --threads <path|->", %{}}
         end
 
       _ ->
-        {:error, :usage, "Usage: plan --threads <path>", %{}}
+        {:error, :usage, "Usage: plan --threads <path|->", %{}}
+    end
+  end
+
+  defp read_threads_json("-") do
+    case IO.read(:stdio, :eof) do
+      content when is_binary(content) ->
+        decode_threads_json(content, "-")
+
+      :eof ->
+        {:error, :invalid_threads, "Threads stdin (-) does not contain valid JSON", %{path: "-"}}
+
+      {:error, reason} ->
+        {:error, :invalid_threads, "Unable to read threads from stdin (-): #{inspect(reason)}", %{path: "-"}}
     end
   end
 

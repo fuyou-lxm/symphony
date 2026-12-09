@@ -4,23 +4,21 @@ defmodule SymphonyT3.PlanTest do
   alias SymphonyT3.Config
   alias SymphonyT3.Plan
 
-  defp build_config(max_concurrent \\ 2) do
-    {:ok, config} =
-      Config.from_workflow(%{
-        "t3" => %{
-          "repository" => "Acme/PowerAgent",
-          "project_id" => "PVT_1",
-          "max_concurrent_agents" => max_concurrent,
-          "states" => %{
-            "dispatch" => ["Todo"],
-            "in_progress" => ["In Progress"],
-            "resume" => ["Rework"],
-            "hold" => ["In Review", "Test"],
-            "terminal" => ["Done"]
-          }
-        }
-      })
+  defp build_config(max_concurrent \\ 2, overrides \\ %{}) do
+    base = %{
+      "repository" => "Acme/PowerAgent",
+      "project_id" => "PVT_1",
+      "max_concurrent_agents" => max_concurrent,
+      "states" => %{
+        "dispatch" => ["Todo"],
+        "in_progress" => ["In Progress"],
+        "resume" => ["Rework"],
+        "hold" => ["In Review", "Test"],
+        "terminal" => ["Done"]
+      }
+    }
 
+    {:ok, config} = Config.from_workflow(%{"t3" => Map.merge(base, overrides)})
     config
   end
 
@@ -61,26 +59,136 @@ defmodule SymphonyT3.PlanTest do
     assert {:ok, threads} = Plan.parse_threads(raw, config)
 
     assert threads == [
-             %{thread_id: "t-1", status: "running", issue_ref: "Acme/PowerAgent#10"},
-             %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#20"},
-             %{thread_id: "t-3", status: "error", issue_ref: "Acme/PowerAgent#21"},
-             %{thread_id: "t-4", status: "running", issue_ref: "Acme/PowerAgent#22"},
-             %{thread_id: "t-5", status: "running", issue_ref: "Acme/PowerAgent#23"}
+             %{thread_id: "t-1", status: "running", issue_ref: "Acme/PowerAgent#10", updated_at: nil},
+             %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#20", updated_at: nil},
+             %{thread_id: "t-3", status: "error", issue_ref: "Acme/PowerAgent#21", updated_at: nil},
+             %{thread_id: "t-4", status: "running", issue_ref: "Acme/PowerAgent#22", updated_at: nil},
+             %{thread_id: "t-5", status: "running", issue_ref: "Acme/PowerAgent#23", updated_at: nil}
            ]
   end
 
-  test "parse_threads rejects invalid JSON structures, duplicate thread_ids, non-string fields, and bad statuses" do
+  test "parse_threads accepts native t3_thread_list wrapper, camelCase fields, timestamps, and skips currentThreadId" do
+    config = build_config()
+
+    wrapper = %{
+      "currentThreadId" => "t-orchestrator",
+      "threads" => [
+        %{
+          "threadId" => "t-orchestrator",
+          "status" => "running",
+          "title" => "[Acme/PowerAgent#99] Orchestrator self",
+          "updatedAt" => "2026-12-09T10:06:46.687Z"
+        },
+        %{
+          "threadId" => "t-camel",
+          "status" => "completed",
+          "issueRef" => "https://github.com/Acme/PowerAgent/issues/12",
+          "updatedAt" => "2026-12-09T10:06:46.687Z"
+        },
+        %{
+          "thread_id" => " t-both ",
+          "threadId" => "t-both",
+          "status" => "waiting",
+          "issue_ref" => "Acme/PowerAgent#15",
+          "issueRef" => " Acme/PowerAgent#15 ",
+          "updated_at" => "2026-12-09T11:00:00Z",
+          "updatedAt" => "2026-12-09T11:00:00Z"
+        },
+        %{
+          "threadId" => "t-nil-ts",
+          "status" => "idle",
+          "issue_ref" => nil,
+          "issueRef" => nil,
+          "title" => "[Acme/PowerAgent#16] Both nil refs",
+          "updatedAt" => nil
+        }
+      ]
+    }
+
+    assert {:ok, threads} = Plan.parse_threads(wrapper, config)
+
+    assert threads == [
+             %{
+               thread_id: "t-camel",
+               status: "idle",
+               issue_ref: "Acme/PowerAgent#12",
+               updated_at: ~U[2026-12-09 10:06:46.687Z]
+             },
+             %{
+               thread_id: "t-both",
+               status: "running",
+               issue_ref: "Acme/PowerAgent#15",
+               updated_at: ~U[2026-12-09 11:00:00Z]
+             },
+             %{
+               thread_id: "t-nil-ts",
+               status: "idle",
+               issue_ref: "Acme/PowerAgent#16",
+               updated_at: nil
+             }
+           ]
+
+    assert {:ok, []} = Plan.parse_threads(%{"threads" => []}, config)
+  end
+
+  test "parse_threads rejects invalid JSON structures, conflicting dual keys, bad timestamps, and bad statuses" do
     config = build_config()
 
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads(%{}, config)
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads(%{"threads" => "bad"}, config)
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads(%{"threads" => [], "currentThreadId" => 123}, config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads(["bad"], config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"status" => "idle"}], config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"thread_id" => "  ", "status" => "idle"}], config)
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"threadId" => 123, "status" => "idle"}], config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"thread_id" => "t1", "status" => "paused"}], config)
     assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{"thread_id" => "t1", "status" => 123}], config)
 
     assert {:error, :invalid_threads, _, _} =
+             Plan.parse_threads([%{"thread_id" => "t1", "threadId" => "t2", "status" => "idle"}], config)
+
+    assert {:error, :invalid_threads, _, %{thread_id: "t1"}} =
+             Plan.parse_threads(
+               [
+                 %{
+                   "threadId" => "t1",
+                   "status" => "idle",
+                   "issue_ref" => "Acme/PowerAgent#1",
+                   "issueRef" => "Acme/PowerAgent#2"
+                 }
+               ],
+               config
+             )
+
+    assert {:error, :invalid_threads, _, %{thread_id: "t1"}} =
+             Plan.parse_threads(
+               [
+                 %{
+                   "threadId" => "t1",
+                   "status" => "idle",
+                   "updated_at" => "2026-12-09T10:00:00Z",
+                   "updatedAt" => "2026-12-09T11:00:00Z"
+                 }
+               ],
+               config
+             )
+
+    assert {:error, :invalid_threads, _, %{thread_id: "t1"}} =
+             Plan.parse_threads(
+               [%{"threadId" => "t1", "status" => "idle", "updated_at" => nil, "updatedAt" => "2026-12-09T11:00:00Z"}],
+               config
+             )
+
+    for bad_ts <- [123, "", "not-a-timestamp", "2026-12-09T10:00:00"] do
+      assert {:error, :invalid_threads, _, %{thread_id: "t1"}} =
+               Plan.parse_threads([%{"threadId" => "t1", "status" => "idle", "updatedAt" => bad_ts}], config)
+    end
+
+    assert {:error, :invalid_threads, _, _} =
              Plan.parse_threads([%{"thread_id" => "t1", "status" => "idle", "issue_ref" => 123}], config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_threads([%{"thread_id" => "t1", "status" => "idle", "issueRef" => 123}], config)
 
     assert {:error, :invalid_threads, _, _} =
              Plan.parse_threads([%{"thread_id" => "t1", "status" => "idle", "title" => 123}], config)
@@ -89,7 +197,7 @@ defmodule SymphonyT3.PlanTest do
              Plan.parse_threads(
                [
                  %{"thread_id" => "t1", "status" => "idle", "issue_ref" => "Acme/PowerAgent#1"},
-                 %{"thread_id" => "t1", "status" => "running", "issue_ref" => "Acme/PowerAgent#2"}
+                 %{"threadId" => "t1", "status" => "running", "issue_ref" => "Acme/PowerAgent#2"}
                ],
                config
              )
@@ -245,5 +353,177 @@ defmodule SymphonyT3.PlanTest do
                client_request_id: "resume:Acme/PowerAgent#2:2026-12-09T11:30:00Z"
              }
            ] = Enum.filter(result.actions, &(&1.action == "resume"))
+  end
+
+  test "compute emits resume_unclaimed without consuming capacity and avoids double-reporting with blockers" do
+    config = build_config(5)
+
+    issues = [
+      issue(1, "Rework", status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(2, "Rework", status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(3, "Rework", status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(4, "Rework", status_updated_at: "not-iso"),
+      issue(5, "Rework", status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(6, "Rework", status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(7, "Todo", title: "Uses preserved slot", status_updated_at: "2026-12-09T10:00:00Z")
+    ]
+
+    threads = [
+      %{thread_id: "t-1", status: "idle", issue_ref: "Acme/PowerAgent#1", updated_at: ~U[2026-12-09 10:05:00Z]},
+      %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#2", updated_at: ~U[2026-12-09 10:00:00Z]},
+      %{thread_id: "t-3", status: "idle", issue_ref: "Acme/PowerAgent#3", updated_at: ~U[2026-12-09 09:55:00Z]},
+      %{thread_id: "t-4", status: "idle", issue_ref: "Acme/PowerAgent#4", updated_at: ~U[2026-12-09 10:05:00Z]},
+      %{thread_id: "t-5-err", status: "error", issue_ref: "Acme/PowerAgent#5", updated_at: ~U[2026-12-09 10:05:00Z]},
+      %{thread_id: "t-5-idle", status: "idle", issue_ref: "Acme/PowerAgent#5", updated_at: ~U[2026-12-09 10:05:00Z]},
+      %{thread_id: "t-6-run", status: "running", issue_ref: "Acme/PowerAgent#6", updated_at: ~U[2026-12-09 10:05:00Z]},
+      %{thread_id: "t-6-idle", status: "idle", issue_ref: "Acme/PowerAgent#6", updated_at: ~U[2026-12-09 10:05:00Z]}
+    ]
+
+    result = Plan.compute(issues, threads, config)
+
+    assert Enum.filter(result.actions, &(&1.action == "report")) == [
+             %{action: "report", issue_ref: "Acme/PowerAgent#1", thread_id: "t-1", reason: "resume_unclaimed"},
+             %{action: "report", issue_ref: "Acme/PowerAgent#5", thread_id: "t-5-err", reason: "thread_error"}
+           ]
+
+    assert Enum.map(Enum.filter(result.actions, &(&1.action == "resume")), & &1.issue_ref) == [
+             "Acme/PowerAgent#2",
+             "Acme/PowerAgent#3",
+             "Acme/PowerAgent#4"
+           ]
+
+    assert [%{action: "dispatch", issue_ref: "Acme/PowerAgent#7"}] =
+             Enum.filter(result.actions, &(&1.action == "dispatch"))
+
+    assert result.summary == %{
+             running: 1,
+             max_concurrent_agents: 5,
+             available_slots_before: 4,
+             available_slots_after: 0,
+             dispatched: 1,
+             resumed: 3,
+             released: 0,
+             reported: 2,
+             skipped_capacity: 0
+           }
+  end
+
+  test "attach_tool_calls builds ready-to-execute tool_calls for dispatch, resume, release, and report" do
+    base_plan = %{
+      actions: [
+        %{action: "release", issue_ref: "Acme/PowerAgent#1", thread_id: "t-1", reason: "terminal_state"},
+        %{action: "report", issue_ref: "Acme/PowerAgent#2", thread_id: "t-2", reason: "resume_unclaimed"},
+        %{
+          action: "resume",
+          issue_ref: "Acme/PowerAgent#3",
+          thread_id: "t-3",
+          status: "Rework",
+          client_request_id: "resume:Acme/PowerAgent#3:2026-12-09T10:00:00Z"
+        },
+        %{
+          action: "dispatch",
+          issue_ref: "Acme/PowerAgent#4",
+          title: "[Acme/PowerAgent#4] Add V3+",
+          url: "https://github.com/Acme/PowerAgent/issues/4",
+          status: "Todo",
+          client_request_id: "Acme/PowerAgent#4:2026-12-09T10:00:00Z"
+        }
+      ],
+      summary: %{
+        running: 0,
+        max_concurrent_agents: 2,
+        available_slots_before: 2,
+        available_slots_after: 0,
+        dispatched: 1,
+        resumed: 1,
+        released: 1,
+        reported: 1,
+        skipped_capacity: 0
+      }
+    }
+
+    prompts = %{"Acme/PowerAgent#4" => "Rendered BRIEF for #4"}
+
+    default_cfg =
+      build_config(2, %{
+        "states" => %{
+          "dispatch" => ["Todo"],
+          "in_progress" => [],
+          "resume" => ["Rework"],
+          "hold" => [],
+          "terminal" => ["Done"]
+        }
+      })
+
+    attached_default = Plan.attach_tool_calls(base_plan, prompts, default_cfg)
+    [rel, rep, res, disp] = attached_default.actions
+
+    assert rel.tool_calls == [
+             %{tool: "t3_thread_organize", arguments: %{"threadId" => "t-1", "action" => "archive"}}
+           ]
+
+    assert rep.tool_calls == []
+
+    assert [%{tool: "t3_thread_send", arguments: res_args}] = res.tool_calls
+    assert res_args["threadId"] == "t-3"
+    assert res_args["mode"] == "queue"
+    assert res_args["clientRequestId"] == "resume:Acme/PowerAgent#3:2026-12-09T10:00:00Z"
+
+    assert String.contains?(
+             res_args["message"],
+             ~s(symphony-t3 issue status "Acme/PowerAgent#3" --from "Rework" --to "In Progress")
+           )
+
+    assert String.contains?(
+             res_args["message"],
+             ~s(symphony-t3 issue status "Acme/PowerAgent#3" --from "In Progress" --to "In Review")
+           )
+
+    assert disp.tool_calls == [
+             %{
+               tool: "t3_thread_launch",
+               arguments: %{
+                 "title" => "[Acme/PowerAgent#4] Add V3+",
+                 "message" => "Rendered BRIEF for #4",
+                 "workspaceStrategy" => %{"type" => "worktree", "startFromOrigin" => true},
+                 "clientRequestId" => "Acme/PowerAgent#4:2026-12-09T10:00:00Z"
+               }
+             },
+             %{
+               tool: "link_issue",
+               arguments: %{
+                 "threadId" => "$launched.threadId",
+                 "url" => "https://github.com/Acme/PowerAgent/issues/4"
+               }
+             }
+           ]
+
+    full_cfg =
+      build_config(2, %{
+        "base_ref" => "origin/master",
+        "model_selection" => %{
+          "model" => "gpt-5.4",
+          "provider" => "codex",
+          "instance_id" => "inst-1",
+          "options" => %{"reasoningEffort" => "high"}
+        }
+      })
+
+    attached_full = Plan.attach_tool_calls(base_plan, prompts, full_cfg)
+    [_, _, _, disp_full] = attached_full.actions
+    [%{tool: "t3_thread_launch", arguments: full_launch_args}, _] = disp_full.tool_calls
+
+    assert full_launch_args["workspaceStrategy"] == %{
+             "type" => "worktree",
+             "startFromOrigin" => true,
+             "baseRef" => "origin/master"
+           }
+
+    assert full_launch_args["modelSelection"] == %{
+             "model" => "gpt-5.4",
+             "provider" => "codex",
+             "instanceId" => "inst-1",
+             "options" => %{"reasoningEffort" => "high"}
+           }
   end
 end
