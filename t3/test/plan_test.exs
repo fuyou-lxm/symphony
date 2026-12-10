@@ -53,6 +53,48 @@ defmodule SymphonyT3.PlanTest do
     }
   end
 
+  test "unlinked managed runs require the exact temporary full title" do
+    config = build_config()
+
+    for title <- ["K-81 · Task", "[Acme/PowerAgent#81] Task", nil] do
+      run = %{
+        "threadId" => "unlinked",
+        "status" => "idle",
+        "managed" => true,
+        "issue_ref" => "Acme/PowerAgent#81",
+        "issues" => [],
+        "title" => title
+      }
+
+      assert {:error, :ambiguous_binding, _, %{thread_id: "unlinked"}} = Plan.parse_threads([run], config)
+    end
+  end
+
+  test "foreign native observations must contain an identity before filtering" do
+    config = build_config()
+
+    for binding <- [
+          %{"tracker" => "", "host" => ""},
+          %{"tracker" => "linear", "host" => "linear.app"},
+          %{"tracker" => "linear", "host" => "linear.app", "scope" => "", "key" => "ABC-1"},
+          %{"tracker" => "linear", "host" => "linear.app", "scope" => "team", "key" => nil}
+        ] do
+      thread = %{
+        "threadId" => "legacy",
+        "title" => "[Acme/PowerAgent#81]",
+        "status" => "idle",
+        "issues" => [binding]
+      }
+
+      assert {:error, :invalid_threads, _, %{thread_id: "legacy"}} = Plan.parse_threads([thread], config)
+    end
+
+    foreign = %{"tracker" => "linear", "host" => "linear.app", "scope" => "team", "key" => "ABC-1"}
+
+    assert {:ok, []} =
+             Plan.parse_threads([%{"threadId" => "foreign", "status" => "idle", "issues" => [foreign]}], config)
+  end
+
   test "managed observations reject contradictory and incomplete full identities before repository filtering" do
     config = build_config()
     binding = native_binding("Acme/PowerAgent", 81)

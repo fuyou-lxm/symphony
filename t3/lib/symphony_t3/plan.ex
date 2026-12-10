@@ -322,7 +322,8 @@ defmodule SymphonyT3.Plan do
          :ok <- validate_optional_title(title, details),
          {:ok, identities} <- native_refs(issues, details),
          {:ok, refs} <-
-           reconcile_refs(explicit, identities, title, config, managed, details) do
+           reconcile_refs(explicit, identities, title, config, managed, details),
+         :ok <- validate_unlinked_run(managed, issues, title, refs, details) do
       temporary = managed and length(refs) == 1 and title == "[#{hd(refs)}]"
       repair = repair_kind(temporary, issues)
       {:ok, {refs, repair}}
@@ -332,6 +333,12 @@ defmodule SymphonyT3.Plan do
   defp repair_kind(false, _issues), do: nil
   defp repair_kind(true, []), do: :link
   defp repair_kind(true, _issues), do: :rename
+
+  defp validate_unlinked_run(true, [], title, [ref], details) do
+    if title == "[#{ref}]", do: :ok, else: binding_error("Unlinked managed Run requires exact temporary title", details)
+  end
+
+  defp validate_unlinked_run(_, _, _, _, _), do: :ok
 
   defp extract_optional_issues(%{"issues" => issues}, _managed, _details) when is_list(issues), do: {:ok, issues}
   defp extract_optional_issues(entry, false, _details) when not is_map_key(entry, "issues"), do: {:ok, []}
@@ -356,13 +363,13 @@ defmodule SymphonyT3.Plan do
     host = Map.get(issue, "host", "github.com")
     url = Map.get(issue, "url")
 
-    with true <- is_binary(tracker) and is_binary(host),
+    with true <- binding_text?(tracker) and binding_text?(host),
          true <- coherent_binding_host?(url, host),
          true <- String.downcase(host) != "github.com" or String.downcase(tracker) == "github" do
       if String.downcase(tracker) == "github" and String.downcase(host) == "github.com" do
         github_binding(Map.get(issue, "scope"), Map.get(issue, "key"), url)
       else
-        {:ok, {:foreign, String.downcase(tracker), String.downcase(host), url, issue["scope"], issue["key"]}}
+        foreign_binding(tracker, host, url, issue["scope"], issue["key"])
       end
     else
       _ -> :error
@@ -370,6 +377,16 @@ defmodule SymphonyT3.Plan do
   end
 
   defp native_ref(_), do: :error
+
+  defp binding_text?(value), do: is_binary(value) and String.trim(value) != ""
+
+  defp foreign_binding(tracker, host, url, scope, key) do
+    if is_binary(url) or (binding_text?(scope) and binding_text?(key)) do
+      {:ok, {:foreign, String.downcase(tracker), String.downcase(host), url, scope, key}}
+    else
+      :error
+    end
+  end
 
   defp coherent_binding_host?(nil, _host), do: true
 
