@@ -132,7 +132,16 @@ defmodule SymphonyT3.MainTest do
       assert decoded["ok"] == expected_ok
 
       if label == "stdin_ok" do
-        assert [%{"action" => "dispatch", "tool_calls" => [%{"tool" => "t3_thread_launch"}, %{"tool" => "link_issue"}]}] =
+        assert [
+                 %{
+                   "action" => "dispatch",
+                   "tool_calls" => [
+                     %{"tool" => "t3_thread_launch"},
+                     %{"tool" => "link_issue"},
+                     %{"tool" => "t3_thread_update"}
+                   ]
+                 }
+               ] =
                  decoded["data"]["actions"]
       end
 

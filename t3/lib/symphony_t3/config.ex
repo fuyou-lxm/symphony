@@ -11,6 +11,7 @@ defmodule SymphonyT3.Config do
     "repository",
     "project_id",
     "t3_project_id",
+    "thread_title_prefix",
     "assignees",
     "status_field",
     "status_field_id",
@@ -51,6 +52,7 @@ defmodule SymphonyT3.Config do
     :repo,
     :project_id,
     :t3_project_id,
+    :thread_title_prefix,
     :assignees,
     :status_field,
     :status_field_id,
@@ -69,6 +71,7 @@ defmodule SymphonyT3.Config do
           repo: String.t(),
           project_id: String.t(),
           t3_project_id: String.t() | nil,
+          thread_title_prefix: String.t() | nil,
           assignees: [String.t()] | nil,
           status_field: String.t(),
           status_field_id: String.t() | nil,
@@ -87,6 +90,7 @@ defmodule SymphonyT3.Config do
          {:ok, {repository, owner, repo}} <- parse_repository(Map.get(t3, "repository")),
          {:ok, project_id} <- parse_required_string(Map.get(t3, "project_id"), "t3.project_id"),
          {:ok, t3_project_id} <- parse_optional_string(Map.get(t3, "t3_project_id"), "t3.t3_project_id"),
+         {:ok, thread_title_prefix} <- parse_thread_title_prefix(Map.get(t3, "thread_title_prefix")),
          {:ok, assignees} <- parse_assignees(Map.get(t3, "assignees")),
          {:ok, status_field} <-
            parse_defaulted_string(Map.get(t3, "status_field"), @default_status_field, "t3.status_field"),
@@ -104,6 +108,7 @@ defmodule SymphonyT3.Config do
          repo: repo,
          project_id: project_id,
          t3_project_id: t3_project_id,
+         thread_title_prefix: thread_title_prefix,
          assignees: assignees,
          status_field: status_field,
          status_field_id: status_field_id,
@@ -197,6 +202,28 @@ defmodule SymphonyT3.Config do
 
   defp parse_optional_string(nil, _field), do: {:ok, nil}
   defp parse_optional_string(value, field), do: parse_required_string(value, field)
+
+  defp parse_thread_title_prefix(nil), do: {:ok, nil}
+
+  defp parse_thread_title_prefix(value) when is_binary(value) do
+    if valid_thread_title_prefix?(value) do
+      {:ok, value}
+    else
+      thread_title_prefix_error()
+    end
+  end
+
+  defp parse_thread_title_prefix(_), do: thread_title_prefix_error()
+
+  defp valid_thread_title_prefix?(value) do
+    value != "" and String.length(value) <= 16 and not String.match?(value, ~r/[\s#\/\[\]]/u)
+  end
+
+  defp thread_title_prefix_error do
+    {:error, :invalid_config,
+     "t3.thread_title_prefix must be a 1..16 character string without whitespace, #, /, [, or ]",
+     %{field: "t3.thread_title_prefix"}}
+  end
 
   defp parse_assignees(nil), do: {:ok, nil}
 

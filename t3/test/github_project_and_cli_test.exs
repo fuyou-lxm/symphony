@@ -460,16 +460,28 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert report.project_id == "PVT_1"
     assert report.project_title == "PowerAgent Roadmap"
     assert report.t3_project_id == nil
+    assert report.thread_title_prefix == nil
     assert report.assignees == nil
     assert report.status_field_id == "PVTSSF_status"
     assert report.status_field_name == "Status"
     assert length(report.options) == 6
     assert report.runtime == %{symphony_started: false, phoenix_started: false, orchestrator_started: false}
 
-    by_id_cfg = %{ctx.config | status_field_id: "PVTSSF_status", t3_project_id: "proj-komp", assignees: ["fuyou-lxm"]}
+    by_id_cfg = %{
+      ctx.config
+      | status_field_id: "PVTSSF_status",
+        t3_project_id: "proj-komp",
+        thread_title_prefix: "K",
+        assignees: ["fuyou-lxm"]
+    }
 
-    assert {:ok, %{status_field_id: "PVTSSF_status", t3_project_id: "proj-komp", assignees: ["fuyou-lxm"]}} =
-             GitHubProject.doctor(by_id_cfg)
+    assert {:ok,
+            %{
+              status_field_id: "PVTSSF_status",
+              t3_project_id: "proj-komp",
+              thread_title_prefix: "K",
+              assignees: ["fuyou-lxm"]
+            }} = GitHubProject.doctor(by_id_cfg)
 
     missing_field_cfg = %{ctx.config | status_field_id: "PVTSSF_absent"}
     assert {:error, :ambiguous_binding, _, _} = GitHubProject.doctor(missing_field_cfg)
@@ -748,7 +760,12 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     File.write!(
       threads_path,
       Jason.encode!([
-        %{"thread_id" => "t-30", "status" => "idle", "title" => "[Acme/PowerAgent#30] Old closed work"},
+        %{
+          "thread_id" => "t-30",
+          "status" => "idle",
+          "managed" => true,
+          "title" => "[Acme/PowerAgent#30] Old closed work"
+        },
         %{"thread_id" => "t-20", "status" => "running", "issue_ref" => "Acme/PowerAgent#20"}
       ])
     )
@@ -771,7 +788,8 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
              %{
                action: "dispatch",
                issue_ref: "Acme/PowerAgent#10",
-               title: "[Acme/PowerAgent#10] Implement V3",
+               launch_title: "[Acme/PowerAgent#10]",
+               title: "#10 · Implement V3",
                url: "https://github.com/Acme/PowerAgent/issues/10",
                status: "Todo",
                client_request_id: "Acme/PowerAgent#10:2026-12-09T03:00:00Z",
@@ -779,7 +797,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
                  %{
                    tool: "t3_thread_launch",
                    arguments: %{
-                     "title" => "[Acme/PowerAgent#10] Implement V3",
+                     "title" => "[Acme/PowerAgent#10]",
                      "message" => expected_prompt,
                      "workspaceStrategy" => %{"type" => "worktree", "startFromOrigin" => true},
                      "clientRequestId" => "Acme/PowerAgent#10:2026-12-09T03:00:00Z"
@@ -790,6 +808,15 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
                    arguments: %{
                      "threadId" => "$launched.threadId",
                      "url" => "https://github.com/Acme/PowerAgent/issues/10"
+                   }
+                 },
+                 %{
+                   tool: "t3_thread_update",
+                   arguments: %{
+                     "threadId" => "$launched.threadId",
+                     "action" => "rename",
+                     "title" => "#10 · Implement V3",
+                     "clientRequestId" => "rename:Acme/PowerAgent#10:2026-12-09T03:00:00Z"
                    }
                  }
                ]
@@ -823,7 +850,9 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       end)
 
     StringIO.close(stdin_io)
-    assert {:ok, %{actions: [%{action: "dispatch", issue_ref: "Acme/PowerAgent#10", tool_calls: [_, _]}]}} = stdin_plan
+
+    assert {:ok, %{actions: [%{action: "dispatch", issue_ref: "Acme/PowerAgent#10", tool_calls: [_, _, _]}]}} =
+             stdin_plan
 
     {:ok, bad_stdin_io} = StringIO.open("{bad-json")
 
@@ -892,6 +921,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
         repository: Acme/PowerAgent
         project_id: PVT_1
         t3_project_id: proj-komp-target
+        thread_title_prefix: K
         assignees: [FUYOU-LXM]
         endpoint: #{ctx.endpoint}
         max_concurrent_agents: 2
@@ -917,9 +947,14 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     assert {:ok, %{actions: [only_dispatch_10]}} = filtered_plan
     assert only_dispatch_10.issue_ref == "Acme/PowerAgent#10"
-    [launch_call, link_call] = only_dispatch_10.tool_calls
+    assert only_dispatch_10.launch_title == "[Acme/PowerAgent#10]"
+    assert only_dispatch_10.title == "K-10 · Implement V3"
+    [launch_call, link_call, rename_call] = only_dispatch_10.tool_calls
+    assert launch_call.arguments["title"] == "[Acme/PowerAgent#10]"
     assert launch_call.arguments["projectId"] == "proj-komp-target"
     assert link_call.arguments["projectId"] == "proj-komp-target"
+    assert rename_call.arguments["action"] == "rename"
+    assert rename_call.arguments["title"] == "K-10 · Implement V3"
 
     assert {:ok, %{ref: "Acme/PowerAgent#10", attempt: nil, prompt: prompt_first}} =
              CLI.evaluate(["--workflow", ctx.workflow_path, "prompt", "Acme/PowerAgent#10"])

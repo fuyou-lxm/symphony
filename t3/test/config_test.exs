@@ -26,6 +26,7 @@ defmodule SymphonyT3.ConfigTest do
     assert config.repo == "PowerAgent"
     assert config.project_id == "PVT_kwDOExample"
     assert config.t3_project_id == nil
+    assert config.thread_title_prefix == nil
     assert config.assignees == nil
     assert config.status_field == "Status"
     assert config.status_field_id == nil
@@ -52,6 +53,7 @@ defmodule SymphonyT3.ConfigTest do
         "repository" => "org/repo",
         "project_id" => " PVT_123 ",
         "t3_project_id" => " proj-komp-1 ",
+        "thread_title_prefix" => "K",
         "assignees" => ["fuyou-lxm", "RoadRay1999", "FUYOU-LXM", "roadray1999"],
         "status_field" => " Stage ",
         "status_field_id" => " PVTSSF_9 ",
@@ -82,6 +84,7 @@ defmodule SymphonyT3.ConfigTest do
     assert {:ok, config} = Config.from_workflow(front_matter)
     assert config.project_id == "PVT_123"
     assert config.t3_project_id == "proj-komp-1"
+    assert config.thread_title_prefix == "K"
     assert config.assignees == ["fuyou-lxm", "RoadRay1999"]
     assert config.status_field == "Stage"
     assert config.status_field_id == "PVTSSF_9"
@@ -120,14 +123,45 @@ defmodule SymphonyT3.ConfigTest do
     assert model_only_cfg.model_selection == %{"model" => "gemini-4-carbon"}
   end
 
-  test "validates t3_project_id, assignees, and matches_assignees?/2" do
+  test "validates t3_project_id, thread_title_prefix, assignees, and matches_assignees?/2" do
     assert {:ok, nil_opts_cfg} =
-             Config.from_workflow(valid_front_matter(%{"t3_project_id" => nil, "assignees" => nil}))
+             Config.from_workflow(
+               valid_front_matter(%{"t3_project_id" => nil, "thread_title_prefix" => nil, "assignees" => nil})
+             )
 
     assert nil_opts_cfg.t3_project_id == nil
+    assert nil_opts_cfg.thread_title_prefix == nil
     assert nil_opts_cfg.assignees == nil
     assert Config.matches_assignees?(nil_opts_cfg, [])
     assert Config.matches_assignees?(nil_opts_cfg, ["teammate"])
+
+    for valid_prefix <- ["K", "PA", "知", "KOMP_2026-v1", String.duplicate("A", 16)] do
+      assert {:ok, prefix_cfg} = Config.from_workflow(valid_front_matter(%{"thread_title_prefix" => valid_prefix}))
+      assert prefix_cfg.thread_title_prefix == valid_prefix
+    end
+
+    for bad_prefix <- [
+          "",
+          "  ",
+          " K",
+          "K ",
+          "K 1",
+          "K\t1",
+          "K\n1",
+          "K\u00A01",
+          "K#1",
+          "K/1",
+          "[K]",
+          "K[",
+          "K]",
+          String.duplicate("A", 17),
+          123,
+          ["K"],
+          %{}
+        ] do
+      assert {:error, :invalid_config, _, %{field: "t3.thread_title_prefix"}} =
+               Config.from_workflow(valid_front_matter(%{"thread_title_prefix" => bad_prefix}))
+    end
 
     for bad_t3_pid <- ["", "   ", 123, ["proj-1"], %{}] do
       assert {:error, :invalid_config, _, %{field: "t3.t3_project_id"}} =

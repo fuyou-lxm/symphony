@@ -59,12 +59,10 @@ defmodule SymphonyT3.PlanTest do
 
     assert {:ok, threads} = Plan.parse_threads(raw, config)
 
-    assert threads == [
+    assert Enum.map(threads, &Map.delete(&1, :managed)) == [
              %{thread_id: "t-1", status: "running", issue_ref: "Acme/PowerAgent#10", updated_at: nil},
              %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#20", updated_at: nil},
-             %{thread_id: "t-3", status: "error", issue_ref: "Acme/PowerAgent#21", updated_at: nil},
-             %{thread_id: "t-4", status: "running", issue_ref: "Acme/PowerAgent#22", updated_at: nil},
-             %{thread_id: "t-5", status: "running", issue_ref: "Acme/PowerAgent#23", updated_at: nil}
+             %{thread_id: "t-3", status: "error", issue_ref: "Acme/PowerAgent#21", updated_at: nil}
            ]
   end
 
@@ -108,7 +106,7 @@ defmodule SymphonyT3.PlanTest do
 
     assert {:ok, threads} = Plan.parse_threads(wrapper, config)
 
-    assert threads == [
+    assert Enum.map(threads, &Map.delete(&1, :managed)) == [
              %{
                thread_id: "t-camel",
                status: "idle",
@@ -141,6 +139,146 @@ defmodule SymphonyT3.PlanTest do
 
     assert {:ok, [%{thread_id: "t-other", issue_ref: "Acme/PowerAgent#17"}]} =
              Plan.parse_threads(snake_wrapper, config)
+  end
+
+  test "native bindings protect identity and infrastructure links block dispatch without granting ownership" do
+    config = build_config()
+
+    binding = fn number ->
+      %{
+        "tracker" => "github",
+        "host" => "github.com",
+        "scope" => "Acme/PowerAgent",
+        "key" => "#{number}",
+        "url" => "https://github.com/Acme/PowerAgent/issues/#{number}"
+      }
+    end
+
+    infra = %{"threadId" => "infra", "status" => "running", "issues" => [binding.(81), binding.(82)]}
+
+    owned = %{
+      "threadId" => "run",
+      "status" => "running",
+      "managed" => true,
+      "title" => "K-83 · Task",
+      "issues" => [binding.(83), binding.(83)]
+    }
+
+    assert {:ok, threads} = Plan.parse_threads([infra, owned], config)
+    assert Enum.map(threads, & &1.issue_ref) == ["Acme/PowerAgent#82", "Acme/PowerAgent#81", "Acme/PowerAgent#83"]
+
+    assert %{actions: [], summary: %{running: 1}} =
+             Plan.compute([issue(81, "Todo"), issue(82, "Done"), issue(83, "Todo")], threads, config)
+
+    assert {:error, :ambiguous_binding, _, _} = Plan.parse_threads([Map.put(infra, "managed", true)], config)
+
+    assert {:error, :ambiguous_binding, _, _} =
+             Plan.parse_threads([Map.put(owned, "issueRef", "Acme/PowerAgent#84")], config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_threads([put_in(owned, ["issues"], [Map.put(binding.(83), "scope", "other/repo")])], config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_threads(
+               [
+                 put_in(owned, ["issues"], [
+                   Map.put(binding.(83), "url", "https://evil.example/Acme/PowerAgent/issues/83")
+                 ])
+               ],
+               config
+             )
+
+    foreign = %{
+      "threadId" => "foreign",
+      "status" => "idle",
+      "title" => "[Acme/PowerAgent#83]",
+      "issues" => [Map.put(binding.(83), "tracker", "linear")]
+    }
+
+    assert {:ok, []} = Plan.parse_threads([foreign], config)
+  end
+
+  test "archived unmanaged links do not change dispatch identity" do
+    config = build_config()
+    thread = %{thread_id: "infra", issue_ref: "Acme/PowerAgent#81", status: "archived", updated_at: nil, managed: false}
+    assert [%{client_request_id: "Acme/PowerAgent#81"}] = Plan.compute([issue(81, "Todo")], [thread], config).actions
+  end
+
+  test "unmanaged running issue owner prevents resuming a managed idle run" do
+    config = build_config()
+
+    threads = [
+      %{thread_id: "run", issue_ref: "Acme/PowerAgent#81", status: "idle", updated_at: nil, managed: true},
+      %{thread_id: "other", issue_ref: "Acme/PowerAgent#81", status: "running", updated_at: nil, managed: false}
+    ]
+
+    assert Plan.compute([issue(81, "Rework")], threads, config).summary.resumed == 0
+  end
+
+  test "invalid managed flag and malformed or URL-only bindings are handled" do
+    config = build_config()
+    base = %{"threadId" => "t", "status" => "idle"}
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads([Map.put(base, "managed", "yes")], config)
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads([Map.put(base, "issues", [%{}])], config)
+
+    for invalid <- ["https://evil.example/Acme/PowerAgent/issues/81", "Acme/PowerAgent#bad"] do
+      assert {:error, :invalid_threads, _, _} = Plan.parse_threads([Map.put(base, "issueRef", invalid)], config)
+    end
+
+    url = "https://github.com/Acme/PowerAgent/issues/81"
+
+    assert {:ok, [%{issue_ref: "Acme/PowerAgent#81"}]} =
+             Plan.parse_threads([Map.put(base, "issues", [%{"url" => url}])], config)
+
+    assert {:error, :ambiguous_binding, _, _} =
+             Plan.parse_threads(
+               [Map.merge(base, %{"issueRef" => "other/repo#81", "issues" => [%{"url" => url}]})],
+               config
+             )
+  end
+
+  test "temporary managed threads repair only after binding observation and never in Rework" do
+    config = build_config()
+
+    temp = %{
+      "threadId" => "run",
+      "status" => "idle",
+      "managed" => true,
+      "title" => "[Acme/PowerAgent#81]",
+      "issues" => []
+    }
+
+    assert {:ok, [thread]} = Plan.parse_threads([temp], config)
+    plan = Plan.compute([issue(81, "Todo")], [thread], config) |> Plan.attach_tool_calls(%{}, config)
+
+    assert [
+             %{
+               action: "repair",
+               tool_calls: [%{tool: "link_issue", arguments: %{"threadId" => "run"}}, %{tool: "t3_thread_update"}]
+             }
+           ] = plan.actions
+
+    assert Plan.compute([issue(81, "Rework")], [thread], config).summary.resumed == 0
+
+    linked =
+      put_in(temp, ["issues"], [
+        %{
+          "tracker" => "github",
+          "host" => "github.com",
+          "scope" => "Acme/PowerAgent",
+          "key" => "81",
+          "url" => "https://github.com/Acme/PowerAgent/issues/81"
+        }
+      ])
+
+    assert {:ok, [thread]} = Plan.parse_threads([linked], config)
+    plan = Plan.compute([issue(81, "Todo")], [thread], config) |> Plan.attach_tool_calls(%{}, config)
+    assert [%{action: "repair", tool_calls: [%{tool: "t3_thread_update"}]} | _] = plan.actions
+    assert Enum.all?(Plan.compute([issue(81, "Rework")], [thread], config).actions, &(&1.action != "repair"))
+    assert {:ok, [thread]} = Plan.parse_threads([Map.delete(temp, "issues")], config)
+    refute Map.has_key?(thread, :repair)
+    assert {:ok, [thread]} = Plan.parse_threads([%{linked | "title" => "manual"}], config)
+    refute Map.has_key?(thread, :repair)
   end
 
   test "parse_threads rejects invalid JSON structures, conflicting dual keys, bad timestamps, and bad statuses" do
@@ -210,6 +348,11 @@ defmodule SymphonyT3.PlanTest do
     assert {:error, :invalid_threads, _, _} =
              Plan.parse_threads([%{"thread_id" => "t1", "status" => "idle", "title" => 123}], config)
 
+    for bad_issues <- ["bad", 123, %{}, ["bad"], [123], [nil], [%{"key" => "1"}, "bad"]] do
+      assert {:error, :invalid_threads, _, %{thread_id: "t1"}} =
+               Plan.parse_threads([%{"threadId" => "t1", "status" => "idle", "issues" => bad_issues}], config)
+    end
+
     assert {:error, :invalid_threads, _, %{thread_id: "t1"}} =
              Plan.parse_threads(
                [
@@ -218,6 +361,50 @@ defmodule SymphonyT3.PlanTest do
                ],
                config
              )
+  end
+
+  test "format_short_title handles prefix/no-prefix, bracket tag stripping, fallbacks, whitespace, and 24-grapheme truncation" do
+    no_prefix_cfg = build_config()
+    prefixed_cfg = build_config(2, %{"thread_title_prefix" => "K"})
+
+    cjk_issue = issue(81, "Todo", title: "[缺陷][PC智能问答台账] 内网环境打开智能问答台账页面加载失败")
+    assert Plan.format_short_title(cjk_issue, prefixed_cfg) == "K-81 · 内网环境打开智能问答台账页面加载失败"
+    assert Plan.format_short_title(cjk_issue, no_prefix_cfg) == "#81 · 内网环境打开智能问答台账页面加载失败"
+
+    mixed_brackets = issue(82, "Todo", title: "  【缺陷】 [模块A]  【子模块】   修复\n\t登录   超时问题  ")
+    assert Plan.format_short_title(mixed_brackets, prefixed_cfg) == "K-82 · 修复 登录 超时问题"
+
+    bracket_only = issue(83, "Todo", title: "[PC智能问答台账]")
+    assert Plan.format_short_title(bracket_only, prefixed_cfg) == "K-83 · PC智能问答台账"
+
+    multi_bracket_only = issue(84, "Todo", title: "[缺陷] 【 PC   智能问答台账 】 ")
+    assert Plan.format_short_title(multi_bracket_only, no_prefix_cfg) == "#84 · PC 智能问答台账"
+
+    empty_bracket_only = issue(85, "Todo", title: "[]")
+    assert Plan.format_short_title(empty_bracket_only, prefixed_cfg) == "K-85 · Issue 85"
+
+    unclosed_ascii = issue(86, "Todo", title: "[unclosed summary")
+    assert Plan.format_short_title(unclosed_ascii, prefixed_cfg) == "K-86 · [unclosed summary"
+
+    unclosed_cjk = issue(87, "Todo", title: "【未闭合标题")
+    assert Plan.format_short_title(unclosed_cjk, no_prefix_cfg) == "#87 · 【未闭合标题"
+
+    assert Plan.format_short_title(issue(88, "Todo", title: ""), prefixed_cfg) == "K-88 · Issue 88"
+    assert Plan.format_short_title(issue(88, "Todo", title: "   \n\t "), no_prefix_cfg) == "#88 · Issue 88"
+
+    exact_24 = String.duplicate("字", 24)
+    assert Plan.format_short_title(issue(89, "Todo", title: exact_24), prefixed_cfg) == "K-89 · #{exact_24}"
+
+    over_24 = "[缺陷][PC智能问答台账] 内网环境打开智能问答台账页面加载失败并且控制台报错无法重试"
+    formatted_over_24 = Plan.format_short_title(issue(90, "Todo", title: over_24), prefixed_cfg)
+    assert formatted_over_24 == "K-90 · 内网环境打开智能问答台账页面加载失败并且控制台…"
+    [_, summary_part] = String.split(formatted_over_24, " · ")
+    assert length(String.graphemes(summary_part)) == 24
+
+    space_at_23 = "1234567890123456789012 trailing words"
+
+    assert Plan.format_short_title(issue(91, "Todo", title: space_at_23), no_prefix_cfg) ==
+             "#91 · 1234567890123456789012…"
   end
 
   test "compute enforces dispatch, concurrency cap, existing thread dedup, and re-dispatch key after archived thread" do
@@ -241,7 +428,8 @@ defmodule SymphonyT3.PlanTest do
              %{
                action: "dispatch",
                issue_ref: "Acme/PowerAgent#10",
-               title: "[Acme/PowerAgent#10] First",
+               launch_title: "[Acme/PowerAgent#10]",
+               title: "#10 · First",
                url: "https://github.com/Acme/PowerAgent/issues/10",
                status: "Todo",
                client_request_id: "Acme/PowerAgent#10:re:1"
@@ -249,7 +437,8 @@ defmodule SymphonyT3.PlanTest do
              %{
                action: "dispatch",
                issue_ref: "Acme/PowerAgent#30",
-               title: "[Acme/PowerAgent#30] Third",
+               launch_title: "[Acme/PowerAgent#30]",
+               title: "#30 · Third",
                url: "https://github.com/Acme/PowerAgent/issues/30",
                status: "Todo",
                client_request_id: "Acme/PowerAgent#30:2026-12-09T08:00:00Z"
@@ -426,7 +615,7 @@ defmodule SymphonyT3.PlanTest do
   end
 
   test "compute filters dispatch, resume, and role reports by assignees while preserving release and thread errors" do
-    config = build_config(5, %{"assignees" => ["fuyou-lxm", "roadray1999"]})
+    config = build_config(5, %{"assignees" => ["fuyou-lxm", "roadray1999"], "thread_title_prefix" => "K"})
 
     issues = [
       issue(1, "Todo", assignees: ["teammate"]),
@@ -500,8 +689,14 @@ defmodule SymphonyT3.PlanTest do
     assert [%{action: "resume", issue_ref: "Acme/PowerAgent#10", thread_id: "t-10-resume"}] =
              Enum.filter(result.actions, &(&1.action == "resume"))
 
-    assert [%{action: "dispatch", issue_ref: "Acme/PowerAgent#9", title: "[Acme/PowerAgent#9] My Todo"}] =
-             Enum.filter(result.actions, &(&1.action == "dispatch"))
+    assert [
+             %{
+               action: "dispatch",
+               issue_ref: "Acme/PowerAgent#9",
+               launch_title: "[Acme/PowerAgent#9]",
+               title: "K-9 · My Todo"
+             }
+           ] = Enum.filter(result.actions, &(&1.action == "dispatch"))
 
     assert result.summary == %{
              running: 0,
@@ -531,7 +726,8 @@ defmodule SymphonyT3.PlanTest do
         %{
           action: "dispatch",
           issue_ref: "Acme/PowerAgent#4",
-          title: "[Acme/PowerAgent#4] Add V3+",
+          launch_title: "[Acme/PowerAgent#4]",
+          title: "K-4 · Add V3+",
           url: "https://github.com/Acme/PowerAgent/issues/4",
           status: "Todo",
           client_request_id: "Acme/PowerAgent#4:2026-12-09T10:00:00Z"
@@ -615,7 +811,7 @@ defmodule SymphonyT3.PlanTest do
              %{
                tool: "t3_thread_launch",
                arguments: %{
-                 "title" => "[Acme/PowerAgent#4] Add V3+",
+                 "title" => "[Acme/PowerAgent#4]",
                  "message" => "Rendered BRIEF for #4",
                  "workspaceStrategy" => %{"type" => "worktree", "startFromOrigin" => true},
                  "clientRequestId" => "Acme/PowerAgent#4:2026-12-09T10:00:00Z"
@@ -627,12 +823,39 @@ defmodule SymphonyT3.PlanTest do
                  "threadId" => "$launched.threadId",
                  "url" => "https://github.com/Acme/PowerAgent/issues/4"
                }
+             },
+             %{
+               tool: "t3_thread_update",
+               arguments: %{
+                 "threadId" => "$launched.threadId",
+                 "action" => "rename",
+                 "title" => "K-4 · Add V3+",
+                 "clientRequestId" => "rename:Acme/PowerAgent#4:2026-12-09T10:00:00Z"
+               }
              }
            ]
+
+    legacy_action_plan = %{
+      base_plan
+      | actions: [
+          %{
+            action: "dispatch",
+            issue_ref: "Acme/PowerAgent#4",
+            title: "[Acme/PowerAgent#4] Legacy fallback",
+            url: "https://github.com/Acme/PowerAgent/issues/4",
+            status: "Todo",
+            client_request_id: "Acme/PowerAgent#4"
+          }
+        ]
+    }
+
+    [legacy_disp] = Plan.attach_tool_calls(legacy_action_plan, prompts, terminal_fallback_cfg).actions
+    assert hd(legacy_disp.tool_calls).arguments["title"] == "[Acme/PowerAgent#4] Legacy fallback"
 
     full_cfg =
       build_config(2, %{
         "t3_project_id" => "proj-komp-target",
+        "thread_title_prefix" => "K",
         "base_ref" => "origin/master",
         "model_selection" => %{
           "model" => "gpt-5.4",
@@ -653,9 +876,11 @@ defmodule SymphonyT3.PlanTest do
 
     [
       %{tool: "t3_thread_launch", arguments: full_launch_args},
-      %{tool: "link_issue", arguments: full_link_args}
+      %{tool: "link_issue", arguments: full_link_args},
+      %{tool: "t3_thread_update", arguments: full_rename_args}
     ] = disp_full.tool_calls
 
+    assert full_launch_args["title"] == "[Acme/PowerAgent#4]"
     assert full_launch_args["projectId"] == "proj-komp-target"
 
     assert full_launch_args["workspaceStrategy"] == %{
@@ -675,6 +900,13 @@ defmodule SymphonyT3.PlanTest do
              "threadId" => "$launched.threadId",
              "url" => "https://github.com/Acme/PowerAgent/issues/4",
              "projectId" => "proj-komp-target"
+           }
+
+    assert full_rename_args == %{
+             "threadId" => "$launched.threadId",
+             "action" => "rename",
+             "title" => "K-4 · Add V3+",
+             "clientRequestId" => "rename:Acme/PowerAgent#4:2026-12-09T10:00:00Z"
            }
   end
 end

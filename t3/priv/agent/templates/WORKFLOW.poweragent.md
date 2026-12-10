@@ -4,6 +4,7 @@ t3:
   project_id: PVT_kwDOExamplePowerAgent
   status_field: Status
   # t3_project_id: <target-code-project-id>
+  # thread_title_prefix: K
   # assignees: [fuyou-lxm, roadray1999]
   base_ref: origin/master # target code repository default branch (e.g., KOMP uses origin/master)
   # model_selection:

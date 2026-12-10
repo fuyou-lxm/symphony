@@ -187,6 +187,7 @@ defmodule SymphonyT3.GitHubProject do
          project_id: project.id,
          project_title: project.title,
          t3_project_id: config.t3_project_id,
+         thread_title_prefix: config.thread_title_prefix,
          assignees: config.assignees,
          status_field_id: field["id"],
          status_field_name: field["name"],
