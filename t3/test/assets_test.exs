@@ -10,13 +10,17 @@ defmodule SymphonyT3.AssetsTest do
     assert skill_meta["name"] == "symphony-orchestrator"
     assert is_binary(skill_meta["description"]) and skill_meta["description"] != ""
     assert String.contains?(skill_body, "includeSubagents: false")
-    assert String.contains?(skill_body, ~s(titleContains: "[owner/repo#"))
+    assert String.contains?(skill_body, ~s(Do NOT filter by `titleContains: "[owner/repo#"`))
     assert String.contains?(skill_body, "currentThreadId")
     assert String.contains?(skill_body, "`t3.t3_project_id`")
     assert String.contains?(skill_body, "`projectId`")
     assert String.contains?(skill_body, "`t3_thread_list`")
+    assert String.contains?(skill_body, "`list_thread_issues`")
     assert String.contains?(skill_body, "`t3_thread_launch`")
     assert String.contains?(skill_body, "`link_issue`")
+    assert String.contains?(skill_body, "`t3_thread_update`")
+    assert String.contains?(skill_body, ~s(`action: "rename"`))
+    assert String.contains?(skill_body, "only after `link_issue` succeeds")
     assert String.contains?(skill_body, "`running`, `waiting` become `running`")
     assert String.contains?(skill_body, "plan --threads -")
     assert String.contains?(skill_body, "`action.tool_calls`")
@@ -33,12 +37,14 @@ defmodule SymphonyT3.AssetsTest do
     template_path = Path.expand("../priv/agent/templates/WORKFLOW.poweragent.md", __DIR__)
     raw_template = File.read!(template_path)
     assert String.contains?(raw_template, "# t3_project_id: <target-code-project-id>")
+    assert String.contains?(raw_template, "# thread_title_prefix: K")
     assert String.contains?(raw_template, "# assignees: [fuyou-lxm, roadray1999]")
     assert String.contains?(raw_template, "KOMP")
     assert {:ok, %{config: front_matter}} = Core.load_workflow(template_path)
     assert {:ok, config} = Config.from_workflow(front_matter)
     assert config.repository == "fuyou-lxm/PowerAgent"
     assert config.t3_project_id == nil
+    assert config.thread_title_prefix == nil
     assert config.assignees == nil
     assert config.base_ref == "origin/master"
     assert config.model_selection == nil

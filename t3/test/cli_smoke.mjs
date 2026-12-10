@@ -19,7 +19,7 @@ const OPTIONS = [
 ];
 
 const issuesState = new Map([
-  [1, { id: 'I_1', number: 1, title: 'Ship planner', body: 'Build V3', issueState: 'OPEN', status: 'Todo', statusUpdatedAt: '2026-12-09T04:00:00Z', itemId: 'PVTI_1', assignees: ['fuyou-lxm'] }],
+  [1, { id: 'I_1', number: 1, title: '[缺陷][PC智能问答台账] Ship planner', body: 'Build V3', issueState: 'OPEN', status: 'Todo', statusUpdatedAt: '2026-12-09T04:00:00Z', itemId: 'PVTI_1', assignees: ['fuyou-lxm'] }],
   [2, { id: 'I_2', number: 2, title: 'Rework PR', body: 'Fix review', issueState: 'OPEN', status: 'Rework', statusUpdatedAt: '2026-12-09T05:00:00Z', itemId: 'PVTI_2', assignees: ['RoadRay1999'] }],
   [3, { id: 'I_3', number: 3, title: 'Closed item', body: 'Already closed', issueState: 'CLOSED', status: 'Done', statusUpdatedAt: '2026-12-09T06:00:00Z', itemId: 'PVTI_3', assignees: [] }],
 ]);
@@ -192,6 +192,7 @@ t3:
   repository: Acme/PowerAgent
   project_id: ${PROJECT_ID}
   t3_project_id: proj-komp-smoke
+  thread_title_prefix: K
   assignees: [FUYOU-LXM]
   endpoint: ${endpoint}
   base_ref: origin/master
@@ -268,12 +269,14 @@ Broken {{ missing_var }}
   });
   assert.equal(doctor.body.data.project_id, PROJECT_ID);
   assert.equal(doctor.body.data.t3_project_id, null);
+  assert.equal(doctor.body.data.thread_title_prefix, null);
   assert.equal(doctor.body.data.assignees, null);
   assert.equal(doctor.body.data.status_field_id, FIELD_ID);
 
   const filteredDoctor = await runCli([`--workflow=${filteredWorkflowPath}`, 'doctor']);
   assert.equal(filteredDoctor.code, 0);
   assert.equal(filteredDoctor.body.data.t3_project_id, 'proj-komp-smoke');
+  assert.equal(filteredDoctor.body.data.thread_title_prefix, 'K');
   assert.deepEqual(filteredDoctor.body.data.assignees, ['FUYOU-LXM']);
 
   const openList = await runCli(['--workflow', workflowPath, 'issues', 'list']);
@@ -307,14 +310,18 @@ Broken {{ missing_var }}
       },
       {
         threadId: 'thread-2',
+        managed: true,
         status: 'completed',
-        title: '[Acme/PowerAgent#2] Rework PR',
+        title: '#2 · Rework PR',
+        issues: [{ scope: 'Acme/PowerAgent', key: '2', url: 'https://github.com/Acme/PowerAgent/issues/2' }],
         updatedAt: '2026-12-09T04:30:00.000Z',
       },
       {
         threadId: 'thread-3',
+        managed: true,
         status: 'idle',
-        issueRef: 'https://github.com/Acme/PowerAgent/issues/3',
+        title: 'Manually renamed closed thread',
+        issues: [{ scope: 'Acme/PowerAgent', key: '3' }],
         updatedAt: '2026-12-09T05:00:00.000Z',
       },
     ],
@@ -335,8 +342,12 @@ Broken {{ missing_var }}
     plan1.body.data.actions[1].tool_calls[0].arguments.message.includes(`--workflow "${workflowPath}"`),
     'Expected resume message to include expanded --workflow path'
   );
+  assert.equal(plan1.body.data.actions[2].launch_title, '[Acme/PowerAgent#1]');
+  assert.equal(plan1.body.data.actions[2].title, '#1 · Ship planner');
   assert.equal(plan1.body.data.actions[2].client_request_id, 'Acme/PowerAgent#1:2026-12-09T04:00:00Z');
+  assert.equal(plan1.body.data.actions[2].tool_calls.length, 3);
   assert.equal(plan1.body.data.actions[2].tool_calls[0].tool, 't3_thread_launch');
+  assert.equal(plan1.body.data.actions[2].tool_calls[0].arguments.title, '[Acme/PowerAgent#1]');
   assert.match(plan1.body.data.actions[2].tool_calls[0].arguments.message, /Acme\/PowerAgent#1/);
   assert.deepEqual(plan1.body.data.actions[2].tool_calls[0].arguments.workspaceStrategy, {
     type: 'worktree',
@@ -353,22 +364,36 @@ Broken {{ missing_var }}
     tool: 'link_issue',
     arguments: { threadId: '$launched.threadId', url: 'https://github.com/Acme/PowerAgent/issues/1' },
   });
+  assert.deepEqual(plan1.body.data.actions[2].tool_calls[2], {
+    tool: 't3_thread_update',
+    arguments: {
+      threadId: '$launched.threadId',
+      action: 'rename',
+      title: '#1 · Ship planner',
+      clientRequestId: 'rename:Acme/PowerAgent#1:2026-12-09T04:00:00Z',
+    },
+  });
   assert.equal('projectId' in plan1.body.data.actions[2].tool_calls[0].arguments, false);
   assert.equal('projectId' in plan1.body.data.actions[2].tool_calls[1].arguments, false);
+  assert.equal('projectId' in plan1.body.data.actions[2].tool_calls[2].arguments, false);
 
   const filteredThreadsPayload = JSON.stringify({
     currentThreadId: 'thread-orchestrator',
     threads: [
       {
         threadId: 'thread-2-err',
+        managed: true,
+        issues: [{ scope: 'Acme/PowerAgent', key: '2' }],
         status: 'failed',
         title: '[Acme/PowerAgent#2] Teammate errored thread still reported',
         updatedAt: '2026-12-09T04:30:00.000Z',
       },
       {
         threadId: 'thread-3',
+        managed: true,
         status: 'idle',
         issueRef: 'https://github.com/Acme/PowerAgent/issues/3',
+        issues: [{ scope: 'Acme/PowerAgent', key: '3' }],
         updatedAt: '2026-12-09T05:00:00.000Z',
       },
     ],
@@ -406,6 +431,9 @@ Broken {{ missing_var }}
     filteredPlan.body.data.actions.map((a) => `${a.action}:${a.issue_ref}:${a.reason ?? ''}`),
     ['release:Acme/PowerAgent#3:issue_closed', 'report:Acme/PowerAgent#2:thread_error', 'dispatch:Acme/PowerAgent#1:']
   );
+  assert.equal(filteredPlan.body.data.actions[2].launch_title, '[Acme/PowerAgent#1]');
+  assert.equal(filteredPlan.body.data.actions[2].title, 'K-1 · Ship planner');
+  assert.equal(filteredPlan.body.data.actions[2].tool_calls[0].arguments.title, '[Acme/PowerAgent#1]');
   assert.equal(filteredPlan.body.data.actions[2].tool_calls[0].arguments.projectId, 'proj-komp-smoke');
   assert.deepEqual(filteredPlan.body.data.actions[2].tool_calls[1], {
     tool: 'link_issue',
@@ -413,6 +441,15 @@ Broken {{ missing_var }}
       threadId: '$launched.threadId',
       url: 'https://github.com/Acme/PowerAgent/issues/1',
       projectId: 'proj-komp-smoke',
+    },
+  });
+  assert.deepEqual(filteredPlan.body.data.actions[2].tool_calls[2], {
+    tool: 't3_thread_update',
+    arguments: {
+      threadId: '$launched.threadId',
+      action: 'rename',
+      title: 'K-1 · Ship planner',
+      clientRequestId: 'rename:Acme/PowerAgent#1:2026-12-09T04:00:00Z',
     },
   });
 
@@ -424,14 +461,18 @@ Broken {{ missing_var }}
     threads: [
       {
         threadId: 'thread-2',
+        managed: true,
         status: 'idle',
         title: '[Acme/PowerAgent#2] Rework PR',
+        issues: [{ scope: 'Acme/PowerAgent', key: '2' }],
         updatedAt: '2026-12-09T05:30:00.000Z',
       },
       {
         threadId: 'thread-3',
+        managed: true,
         status: 'archived',
         issueRef: 'Acme/PowerAgent#3',
+        issues: [{ scope: 'Acme/PowerAgent', key: '3' }],
       },
     ],
   });
@@ -490,8 +531,14 @@ Broken {{ missing_var }}
   await writeFile(
     threadsPath,
     JSON.stringify([
-      { thread_id: 'thread-1', status: 'waiting', title: '[Acme/PowerAgent#1] Ship planner' },
-      { thread_id: 'thread-2', status: 'queued', issue_ref: 'Acme/PowerAgent#2' },
+      { thread_id: 'thread-1', managed: true, status: 'waiting', title: '#1 · Ship planner', issues: [{ scope: 'Acme/PowerAgent', key: '1' }] },
+      {
+        thread_id: 'thread-2',
+        managed: true,
+        status: 'queued',
+        title: 'K-2 · Rework PR',
+        issues: [{ scope: 'Acme/PowerAgent', key: '2', url: 'https://github.com/Acme/PowerAgent/issues/2' }],
+      },
       { thread_id: 'thread-3', status: 'archived', issue_ref: 'Acme/PowerAgent#3' },
     ])
   );

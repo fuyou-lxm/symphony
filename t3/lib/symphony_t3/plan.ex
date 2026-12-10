@@ -22,11 +22,15 @@ defmodule SymphonyT3.Plan do
     "failed" => "error",
     "archived" => "archived"
   }
+  @max_summary_graphemes 24
+  @ascii_tag_regex ~r/\A\[([^\[\]]*)\]/u
+  @cjk_tag_regex ~r/\A【([^【】]*)】/u
 
   @type thread :: %{
           required(:thread_id) => String.t(),
           required(:status) => String.t(),
           required(:issue_ref) => String.t(),
+          required(:managed) => boolean(),
           optional(:updated_at) => DateTime.t() | nil
         }
 
@@ -57,7 +61,7 @@ defmodule SymphonyT3.Plan do
         }
 
   @spec parse_threads(term(), Config.t()) ::
-          {:ok, [thread()]} | {:error, :invalid_threads, String.t(), map()}
+          {:ok, [thread()]} | {:error, :invalid_threads | :ambiguous_binding, String.t(), map()}
   def parse_threads(raw_threads, %Config{} = config) when is_list(raw_threads) do
     parse_thread_entries(raw_threads, nil, config)
   end
@@ -77,23 +81,36 @@ defmodule SymphonyT3.Plan do
   def compute(issues, threads, %Config{} = config) when is_list(issues) and is_list(threads) do
     {archived_threads, raw_active} = Enum.split_with(threads, &(&1.status == "archived"))
     active_threads = Enum.sort_by(raw_active, & &1.thread_id)
-    archived_counts = Enum.frequencies_by(archived_threads, & &1.issue_ref)
 
-    running_count = Enum.count(active_threads, &(&1.status == "running"))
+    archived_counts =
+      archived_threads |> Enum.filter(&managed?/1) |> Enum.frequencies_by(& &1.issue_ref)
+
+    running_count =
+      active_threads
+      |> Enum.filter(&(&1.status == "running" and managed?(&1)))
+      |> Enum.uniq_by(& &1.thread_id)
+      |> length()
+
     initial_slots = max(0, config.max_concurrent_agents - running_count)
     threads_by_ref = Enum.group_by(active_threads, & &1.issue_ref)
+    owned_threads = Enum.filter(active_threads, &managed?/1)
+    owned_by_ref = Enum.group_by(owned_threads, & &1.issue_ref)
+    linked_by_ref = owned_threads |> Enum.reject(&(Map.get(&1, :repair) == :link)) |> Enum.group_by(& &1.issue_ref)
     sorted_issues = Enum.sort_by(issues, & &1.number)
 
-    release_actions = build_release_actions(sorted_issues, threads_by_ref, config)
-    report_actions = build_report_actions(sorted_issues, active_threads, threads_by_ref, config)
+    release_actions = build_release_actions(sorted_issues, linked_by_ref, config)
+    report_actions = build_report_actions(sorted_issues, owned_threads, owned_by_ref, config)
 
     {resume_actions, slots_after_resume, skipped_resume} =
-      build_resume_actions(sorted_issues, threads_by_ref, config, initial_slots)
+      build_resume_actions(sorted_issues, owned_by_ref, config, initial_slots)
 
     {dispatch_actions, final_slots, skipped_dispatch} =
       build_dispatch_actions(sorted_issues, threads_by_ref, archived_counts, config, slots_after_resume)
 
-    actions = release_actions ++ report_actions ++ resume_actions ++ dispatch_actions
+    {repair_actions, repair_reports} = build_repair_actions(sorted_issues, owned_by_ref, config)
+
+    actions =
+      repair_actions ++ release_actions ++ repair_reports ++ report_actions ++ resume_actions ++ dispatch_actions
 
     %{
       actions: actions,
@@ -105,10 +122,24 @@ defmodule SymphonyT3.Plan do
         dispatched: length(dispatch_actions),
         resumed: length(resume_actions),
         released: length(release_actions),
-        reported: length(report_actions),
+        reported: length(report_actions) + length(repair_reports),
         skipped_capacity: skipped_resume + skipped_dispatch
       }
     }
+  end
+
+  defp managed?(thread), do: Map.get(thread, :managed, false) == true
+
+  @spec format_short_title(map(), Config.t()) :: String.t()
+  def format_short_title(%{number: number} = issue, %Config{} = config) when is_integer(number) do
+    tag = format_issue_tag(number, config.thread_title_prefix)
+    summary = clean_issue_summary(Map.get(issue, :title, ""))
+
+    if summary != "" do
+      "#{tag} · #{summary}"
+    else
+      "#{tag} · Issue #{number}"
+    end
   end
 
   @spec attach_tool_calls(result(), %{String.t() => String.t()}, Config.t(), keyword()) :: result()
@@ -136,7 +167,7 @@ defmodule SymphonyT3.Plan do
     raw_threads
     |> Enum.reduce_while({:ok, {[], MapSet.new()}}, fn entry, {:ok, {acc, seen_ids}} ->
       case parse_single_thread(entry, current_thread_id, config, seen_ids) do
-        {:keep, thread, next_seen} -> {:cont, {:ok, {[thread | acc], next_seen}}}
+        {:keep, threads, next_seen} -> {:cont, {:ok, {Enum.reverse(threads, acc), next_seen}}}
         {:skip, next_seen} -> {:cont, {:ok, {acc, next_seen}}}
         {:error, _, _, _} = err -> {:halt, err}
       end
@@ -166,14 +197,26 @@ defmodule SymphonyT3.Plan do
   defp parse_non_current_thread(entry, thread_id, next_seen, config) do
     with {:ok, status} <- parse_thread_status(Map.get(entry, "status"), thread_id),
          {:ok, updated_at} <- parse_thread_updated_at(entry, thread_id),
-         {:ok, resolved_ref} <- resolve_thread_issue_ref(entry, config, thread_id) do
-      case resolved_ref do
-        nil ->
-          {:skip, next_seen}
+         {:ok, managed} <- parse_managed(entry, thread_id),
+         {:ok, {refs, repair}} <- resolve_thread_issue_ref(entry, config, thread_id, managed) do
+      threads =
+        Enum.map(refs, fn ref ->
+          thread_record(thread_id, status, ref, updated_at, managed, repair)
+        end)
 
-        issue_ref ->
-          {:keep, %{thread_id: thread_id, status: status, issue_ref: issue_ref, updated_at: updated_at}, next_seen}
-      end
+      {:keep, threads, next_seen}
+    end
+  end
+
+  defp thread_record(thread_id, status, ref, updated_at, managed, repair) do
+    thread = %{thread_id: thread_id, status: status, issue_ref: ref, updated_at: updated_at, managed: managed}
+    if repair, do: Map.put(thread, :repair, repair), else: thread
+  end
+
+  defp parse_managed(entry, thread_id) do
+    case Map.get(entry, "managed", false) do
+      value when is_boolean(value) -> {:ok, value}
+      _ -> {:error, :invalid_threads, "Thread managed must be a boolean", %{thread_id: thread_id}}
     end
   end
 
@@ -270,56 +313,251 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp resolve_thread_issue_ref(entry, config, thread_id) do
+  defp resolve_thread_issue_ref(entry, config, thread_id, managed) do
     details = %{thread_id: thread_id}
     title = Map.get(entry, "title")
 
-    with {:ok, maybe_ref} <- extract_dual_optional_string(entry, "issue_ref", "issueRef", details),
-         :ok <- validate_optional_title(title, details) do
-      {:ok, resolve_validated_ref_fields(maybe_ref, title, config)}
+    with {:ok, explicit} <- extract_dual_optional_string(entry, "issue_ref", "issueRef", details),
+         {:ok, issues} <- extract_optional_issues(entry, managed, details),
+         :ok <- validate_optional_title(title, details),
+         {:ok, identities} <- native_refs(issues, details),
+         {:ok, refs} <-
+           reconcile_refs(explicit, identities, title, config, managed, details),
+         :ok <- validate_unlinked_run(managed, issues, title, refs, details) do
+      temporary = managed and length(refs) == 1 and title == "[#{hd(refs)}]"
+      repair = repair_kind(temporary, issues)
+      {:ok, {refs, repair}}
     end
   end
+
+  defp repair_kind(false, _issues), do: nil
+  defp repair_kind(true, []), do: :link
+  defp repair_kind(true, _issues), do: :rename
+
+  defp validate_unlinked_run(true, [], title, [ref], details) do
+    if title == "[#{ref}]", do: :ok, else: binding_error("Unlinked managed Run requires exact temporary title", details)
+  end
+
+  defp validate_unlinked_run(_, _, _, _, _), do: :ok
+
+  defp extract_optional_issues(%{"issues" => issues}, _managed, _details) when is_list(issues), do: {:ok, issues}
+  defp extract_optional_issues(entry, false, _details) when not is_map_key(entry, "issues"), do: {:ok, []}
+
+  defp extract_optional_issues(_, _, details),
+    do: {:error, :invalid_threads, "Thread issues observation must be a list", details}
 
   defp validate_optional_title(title, _details) when is_nil(title) or is_binary(title), do: :ok
+  defp validate_optional_title(_, details), do: {:error, :invalid_threads, "Thread title must be a string", details}
 
-  defp validate_optional_title(_title, details) do
-    {:error, :invalid_threads, "Thread title must be a string when provided", details}
+  defp native_refs(issues, details) do
+    Enum.reduce_while(issues, {:ok, []}, fn issue, {:ok, refs} ->
+      case native_ref(issue) do
+        {:ok, ref} -> {:cont, {:ok, [ref | refs]}}
+        :error -> {:halt, {:error, :invalid_threads, "Malformed or inconsistent issue binding", details}}
+      end
+    end)
   end
 
-  defp resolve_validated_ref_fields(maybe_ref, title, config) do
-    trimmed_ref = maybe_ref || ""
+  defp native_ref(issue) when is_map(issue) do
+    tracker = Map.get(issue, "tracker", "github")
+    host = Map.get(issue, "host", "github.com")
+    url = Map.get(issue, "url")
 
-    case parse_matching_ref(trimmed_ref, config) do
-      {:ok, ref} -> ref
-      :none -> extract_matching_title_ref(title, config)
+    with true <- binding_token?(tracker) and binding_token?(host),
+         true <- coherent_binding_host?(url, host),
+         true <- String.downcase(host) != "github.com" or String.downcase(tracker) == "github" do
+      if String.downcase(tracker) == "github" and String.downcase(host) == "github.com" do
+        github_binding(Map.get(issue, "scope"), Map.get(issue, "key"), url)
+      else
+        foreign_binding(tracker, host, url, issue["scope"], issue["key"])
+      end
+    else
+      _ -> :error
     end
   end
 
-  defp parse_matching_ref("", _config), do: :none
+  defp native_ref(_), do: :error
 
-  defp parse_matching_ref(trimmed_ref, config) do
-    case IssueRef.parse(trimmed_ref, config) do
-      {:ok, %{ref: ref}} ->
-        {:ok, ref}
+  defp binding_text?(value), do: is_binary(value) and String.trim(value) != ""
+  defp binding_token?(value), do: binding_text?(value) and not Regex.match?(~r/\s/u, value)
+
+  defp foreign_binding(tracker, host, url, scope, key) do
+    if binding_text?(scope) and binding_text?(key) do
+      {:ok, {:foreign, String.downcase(tracker), String.downcase(host), url, scope, key}}
+    else
+      :error
+    end
+  end
+
+  defp coherent_binding_host?(nil, _host), do: true
+
+  defp coherent_binding_host?(url, host) when is_binary(url) do
+    case URI.new(String.trim(url)) do
+      {:ok, %URI{scheme: scheme, host: url_host, userinfo: nil}}
+      when scheme in ["https", "http"] and is_binary(url_host) ->
+        String.downcase(url_host) == String.downcase(host)
 
       _ ->
-        parse_matching_url(trimmed_ref, config)
+        false
     end
   end
 
-  defp parse_matching_url(trimmed_ref, config) do
-    case IssueRef.parse_url(trimmed_ref, config) do
-      {:ok, %{ref: ref}} -> {:ok, ref}
-      _ -> :none
+  defp coherent_binding_host?(_, _), do: false
+
+  defp github_binding(scope, key, url) do
+    scoped = if is_binary(scope) and is_binary(key), do: String.trim(scope) <> "#" <> String.trim(key)
+    url_ref = github_url_ref(url)
+
+    cond do
+      not is_nil(url) and is_nil(url_ref) -> :error
+      not is_nil(scope) or not is_nil(key) -> scoped_binding(scoped, url_ref)
+      is_binary(url_ref) -> {:ok, String.downcase(url_ref)}
+      true -> :error
     end
   end
 
-  defp extract_matching_title_ref(title, config) do
-    with {:ok, extracted} <- IssueRef.extract_from_title(title),
-         {:ok, %{ref: ref}} <- IssueRef.parse(extracted, config) do
-      ref
+  defp scoped_binding(scoped, url_ref) when is_binary(scoped) do
+    if Regex.match?(~r/\A[^\/#\s]+\/[^\/#\s]+#[1-9][0-9]*\z/, scoped) and
+         (is_nil(url_ref) or String.downcase(scoped) == String.downcase(url_ref)) do
+      {:ok, String.downcase(scoped)}
+    else
+      :error
+    end
+  end
+
+  defp scoped_binding(_, _), do: :error
+
+  defp github_url_ref(url) when is_binary(url) do
+    with {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: nil, path: path}} <- URI.new(String.trim(url)),
+         true <- scheme in ["https", "http"] and is_binary(host) and is_binary(path),
+         true <- String.downcase(host) == "github.com" and port == URI.default_port(scheme),
+         [_, owner, repo, number] <- Regex.run(~r/\A\/([^\/\s#?]+)\/([^\/\s#?]+)\/issues\/([1-9][0-9]*)\z/, path) do
+      "#{owner}/#{repo}##{number}"
     else
       _ -> nil
+    end
+  end
+
+  defp github_url_ref(_), do: nil
+
+  defp malformed_explicit?(explicit) when is_binary(explicit) do
+    cond do
+      String.starts_with?(explicit, ["http://", "https://"]) -> is_nil(github_url_ref(explicit))
+      String.contains?(explicit, "#") -> not Regex.match?(~r/\A[^\/#\s]+\/[^\/#\s]+#[1-9][0-9]*\z/, explicit)
+      true -> false
+    end
+  end
+
+  defp malformed_explicit?(_), do: false
+
+  defp reconcile_refs(explicit, identities, title, config, managed, details) do
+    native = Enum.uniq(identities)
+    explicit_ref = canonical_ref(explicit)
+
+    title_ref =
+      case IssueRef.extract_from_title(title) do
+        {:ok, ref} -> String.downcase(ref)
+        :error -> nil
+      end
+
+    cond do
+      malformed_explicit?(explicit) ->
+        {:error, :invalid_threads, "Malformed explicit issue binding", details}
+
+      managed and length(native) > 1 ->
+        binding_error("Multiple issue bindings for managed thread", details)
+
+      binding_conflict?(explicit_ref, title_ref, native, managed) ->
+        binding_error("Conflicting issue bindings for thread", details)
+
+      true ->
+        refs =
+          resolved_refs(explicit_ref, native, title_ref)
+          |> Enum.map(&parse_matching_ref(&1, config))
+          |> Enum.reject(&is_nil/1)
+
+        validate_resolved_refs(refs, managed, details)
+    end
+  end
+
+  defp binding_conflict?(explicit, title, native, managed) do
+    native_conflict?(explicit, native) or different_refs?(explicit, title) or
+      (managed and native_conflict?(title, native))
+  end
+
+  defp native_conflict?(nil, _), do: false
+  defp native_conflict?(_, []), do: false
+  defp native_conflict?(ref, native), do: ref not in native
+
+  defp different_refs?(nil, _), do: false
+  defp different_refs?(_, nil), do: false
+  defp different_refs?(left, right), do: left != right
+
+  defp binding_error(message, details), do: {:error, :ambiguous_binding, message, details}
+  defp resolved_refs(_explicit, [_ | _] = native, _title), do: Enum.filter(native, &is_binary/1)
+  defp resolved_refs(explicit, [], _title) when is_binary(explicit), do: [explicit]
+  defp resolved_refs(nil, [], title), do: List.wrap(title)
+
+  defp validate_resolved_refs([], true, details),
+    do: binding_error("Managed thread has no matching issue identity", details)
+
+  defp validate_resolved_refs(refs, _managed, _details), do: {:ok, refs}
+
+  defp canonical_ref(ref) when ref in [nil, ""], do: nil
+
+  defp canonical_ref(ref) do
+    if String.starts_with?(ref, ["http://", "https://"]) do
+      case github_url_ref(ref) do
+        nil -> nil
+        full -> String.downcase(full)
+      end
+    else
+      if Regex.match?(~r/\A[^\/#\s]+\/[^\/#\s]+#[1-9][0-9]*\z/, ref), do: String.downcase(ref)
+    end
+  end
+
+  defp parse_matching_ref(ref, config) do
+    parsed = canonical_ref(ref)
+
+    case parsed && IssueRef.parse(parsed, config) do
+      {:ok, %{ref: matching}} -> matching
+      _ -> nil
+    end
+  end
+
+  defp build_repair_actions(issues, threads_by_ref, config) do
+    actions =
+      Enum.flat_map(issues, fn issue ->
+        owned = Map.get(threads_by_ref, issue.ref, [])
+        owned |> Enum.filter(&Map.has_key?(&1, :repair)) |> Enum.flat_map(&repair_action(&1, issue, owned, config))
+      end)
+
+    Enum.split_with(actions, &(&1.action == "repair"))
+  end
+
+  defp repair_action(%{repair: repair, thread_id: id}, issue, owned, config) do
+    cond do
+      length(owned) > 1 ->
+        [%{action: "report", issue_ref: issue.ref, thread_id: id, reason: "ambiguous_repair"}]
+
+      issue.issue_state == "OPEN" and role_for(issue, config) in [:dispatch, :in_progress, :hold] and
+          issue_matches_assignees?(issue, config) ->
+        [
+          %{
+            action: "repair",
+            issue_ref: issue.ref,
+            thread_id: id,
+            url: issue.url,
+            title: format_short_title(issue, config),
+            link: repair == :link
+          }
+        ]
+
+      repair == :link or role_for(issue, config) == :resume ->
+        [%{action: "report", issue_ref: issue.ref, thread_id: id, reason: "repair_deferred"}]
+
+      true ->
+        []
     end
   end
 
@@ -414,7 +652,8 @@ defmodule SymphonyT3.Plan do
   end
 
   defp dispatch_idle_reports(issue, attached, config) do
-    if role_for(issue, config) == :dispatch and attached != [] and Enum.all?(attached, &(&1.status == "idle")) do
+    if role_for(issue, config) == :dispatch and attached != [] and
+         Enum.all?(attached, &(&1.status == "idle" and not Map.has_key?(&1, :repair))) do
       [%{action: "report", issue_ref: issue.ref, thread_id: hd(attached).thread_id, reason: "dispatch_thread_idle"}]
     else
       []
@@ -463,12 +702,16 @@ defmodule SymphonyT3.Plan do
 
   defp classify_attached_resume_threads(issue, attached) do
     has_blocker? = Enum.any?(attached, &(&1.status in ["running", "error"]))
-    idle_thread = if has_blocker?, do: nil, else: Enum.find(attached, &(&1.status == "idle"))
+    idle_thread = if has_blocker?, do: nil, else: Enum.find(attached, &resumable_owner?/1)
 
     case idle_thread do
       nil -> :blocked
       thread -> classify_idle_resume_thread(issue, thread)
     end
+  end
+
+  defp resumable_owner?(thread) do
+    thread.status == "idle" and managed?(thread) and Map.get(thread, :repair) != :link
   end
 
   defp classify_idle_resume_thread(issue, thread) do
@@ -507,7 +750,8 @@ defmodule SymphonyT3.Plan do
             action = %{
               action: "dispatch",
               issue_ref: issue.ref,
-              title: "[#{issue.ref}] #{issue.title}",
+              launch_title: "[#{issue.ref}]",
+              title: format_short_title(issue, config),
               url: issue.url,
               status: issue.state,
               client_request_id: dispatch_request_id(issue, archived_counts)
@@ -567,8 +811,8 @@ defmodule SymphonyT3.Plan do
 
     launch_args =
       %{
-        "title" => action.title,
-        "message" => Map.fetch!(rendered_prompts, action.issue_ref),
+        "title" => Map.get(action, :launch_title) || action.title,
+        "message" => launch_message(action, Map.fetch!(rendered_prompts, action.issue_ref)),
         "workspaceStrategy" => workspace_strategy,
         "clientRequestId" => action.client_request_id
       }
@@ -579,12 +823,45 @@ defmodule SymphonyT3.Plan do
       %{"threadId" => "$launched.threadId", "url" => action.url}
       |> maybe_put_arg("projectId", config.t3_project_id)
 
+    rename_args = %{
+      "threadId" => "$launched.threadId",
+      "action" => "rename",
+      "title" => action.title,
+      "clientRequestId" => "rename:#{action.client_request_id}"
+    }
+
     tool_calls = [
       %{tool: "t3_thread_launch", arguments: launch_args},
-      %{tool: "link_issue", arguments: link_issue_args}
+      %{tool: "link_issue", arguments: link_issue_args},
+      %{tool: "t3_thread_update", arguments: rename_args}
     ]
 
     Map.put(action, :tool_calls, tool_calls)
+  end
+
+  defp attach_action_tool_calls(%{action: "repair"} = action, _prompts, config, _workflow_path) do
+    link =
+      if action.link do
+        args =
+          %{"threadId" => action.thread_id, "url" => action.url}
+          |> maybe_put_arg("projectId", config.t3_project_id)
+
+        [%{tool: "link_issue", arguments: args}]
+      else
+        []
+      end
+
+    rename = %{
+      tool: "t3_thread_update",
+      arguments: %{
+        "threadId" => action.thread_id,
+        "action" => "rename",
+        "title" => action.title,
+        "clientRequestId" => "rename:repair:#{action.thread_id}"
+      }
+    }
+
+    Map.put(action, :tool_calls, link ++ [rename])
   end
 
   defp attach_action_tool_calls(%{action: "resume"} = action, _rendered_prompts, config, workflow_path) do
@@ -605,6 +882,11 @@ defmodule SymphonyT3.Plan do
 
   defp attach_action_tool_calls(%{action: "report"} = action, _rendered_prompts, _config, _workflow_path) do
     Map.put(action, :tool_calls, [])
+  end
+
+  defp launch_message(action, prompt) do
+    marker = Jason.encode!(%{issue_ref: action.issue_ref, client_request_id: action.client_request_id})
+    "SYMPHONY_T3_RUN_V1 " <> marker <> "\n\n" <> prompt
   end
 
   defp build_resume_message(action, config, workflow_path) do
@@ -637,6 +919,58 @@ defmodule SymphonyT3.Plan do
   end
 
   defp resume_cli_prefix(_), do: "symphony-t3"
+
+  defp format_issue_tag(number, prefix) when is_binary(prefix), do: "#{prefix}-#{number}"
+  defp format_issue_tag(number, nil), do: "##{number}"
+
+  defp clean_issue_summary(raw_title) when is_binary(raw_title) do
+    trimmed = String.trim(raw_title)
+
+    trimmed
+    |> strip_leading_bracket_tags(nil, trimmed)
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+    |> truncate_graphemes(@max_summary_graphemes)
+  end
+
+  defp strip_leading_bracket_tags(text, last_inner, original) do
+    case match_leading_tag(text) do
+      [full_match, inner] ->
+        rest =
+          text
+          |> binary_part(byte_size(full_match), byte_size(text) - byte_size(full_match))
+          |> String.trim_leading()
+
+        strip_leading_bracket_tags(rest, String.trim(inner), original)
+
+      nil ->
+        choose_summary_source(text, last_inner, original)
+    end
+  end
+
+  defp match_leading_tag("[" <> _ = text), do: Regex.run(@ascii_tag_regex, text)
+  defp match_leading_tag("【" <> _ = text), do: Regex.run(@cjk_tag_regex, text)
+  defp match_leading_tag(_text), do: nil
+
+  defp choose_summary_source(text, _last_inner, _original) when text != "", do: text
+  defp choose_summary_source("", last_inner, _original) when is_binary(last_inner) and last_inner != "", do: last_inner
+  defp choose_summary_source("", _last_inner, _original), do: ""
+
+  defp truncate_graphemes(text, max_len) do
+    graphemes = String.graphemes(text)
+
+    if length(graphemes) > max_len do
+      prefix =
+        graphemes
+        |> Enum.take(max_len - 1)
+        |> Enum.join()
+        |> String.trim_trailing()
+
+      prefix <> "…"
+    else
+      text
+    end
+  end
 
   defp maybe_put_arg(map, _key, nil), do: map
   defp maybe_put_arg(map, key, value), do: Map.put(map, key, value)

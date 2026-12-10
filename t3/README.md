@@ -31,6 +31,7 @@ t3:
   repository: owner/repo
   project_id: PVT_kwDOExample
   # t3_project_id: <target-code-project-id>
+  # thread_title_prefix: K
   # assignees: [fuyou-lxm, roadray1999]
   status_field: Status
   # status_field_id: PVTSSF_lADOExample
@@ -57,6 +58,7 @@ Prompt body for {{ issue.identifier }} ({{ issue.url }})
 Optional filtering and launch configuration keys under `t3`:
 
 - `t3_project_id`: non-empty string identifying the target T3 Code project. When configured, `plan` injects `"projectId"` into `t3_thread_launch` and `link_issue` `tool_calls` (and the Orchestrator passes it as `projectId` to `t3_thread_list`).
+- `thread_title_prefix`: optional `1..16` character string without Unicode whitespace, `#`, `/`, `[`, or `]` (for example `K`). Formats compact dispatched thread display titles as `<prefix>-<number> · <short summary>` (e.g. `K-81 · 内网环境打开智能问答台账页面加载失败`), or `#<number> · <short summary>` (e.g. `#81 · ...`) when omitted or `nil`. Leading `[...]` and `【...】` tags are stripped (falling back to the last stripped tag's inner text when bracket-only), whitespace is collapsed, and summaries longer than 24 graphemes are truncated to 23 graphemes plus `…` (using `Issue N` when no meaningful summary remains).
 - `assignees`: non-empty list of non-empty, whitespace-free GitHub login strings (deduplicated case-insensitively). When configured, `plan` only dispatches, resumes, or emits open-issue role reports (`missing_thread_for_resume`, `resume_unclaimed`, `dispatch_thread_idle`) for issues with at least one matching assignee (case-insensitive), while still emitting `release` and `thread_error` / `orphan_thread_error` for attached threads.
 - `base_ref`: non-empty git ref without whitespace (for example `origin/master`), emitted as `workspaceStrategy.baseRef` on `dispatch` actions.
 - `model_selection`: map normalized to camelCase `modelSelection` (`model` required; optional `provider`, `instance_id`/`instanceId` normalized to `instanceId`, and `options` map) on `dispatch` actions.
@@ -86,15 +88,18 @@ Every command writes a single-line JSON envelope to `stdout` and redirects Logge
 
 ### `plan --threads <path|->`
 
+Native tracker and host tokens cannot contain whitespace. Foreign trackers require non-empty `scope` and `key`; URL-only observations are supported only for validated GitHub Issue URLs.
+
 - **Input**: Pass a JSON file path or `-` to read from `stdin`. Accepts either a JSON array `[...]` or a raw `t3_thread_list` response object `{"currentThreadId": "...", "threads": [...]}` (automatically excluding any thread matching `currentThreadId`).
-- **Thread fields**: Accepts both snake_case (`thread_id`, `issue_ref`, `updated_at`) and native T3 camelCase (`threadId`, `issueRef`, `updatedAt`, falling back to `[owner/repo#N]` in `title`). Conflicting snake_case/camelCase values or invalid ISO-8601 timestamps fail with `invalid_threads` (exit `2`).
-- **Status normalization**: Normalizes `preparing`, `queued`, `starting`, `running`, `waiting` -> `running`; `idle`, `completed`, `interrupted`, `cancelled`, `rolled_back` -> `idle`; `failed`, `error` -> `error`; `archived` -> `archived`.
+- **Thread fields**: Accepts `thread_id` / `threadId`, `issue_ref` / `issueRef`, `updated_at` / `updatedAt`, and an `issues` array from `list_thread_issues`. Managed Runs require a complete array observation, including `[]` for an unlinked Run. Full GitHub identities are validated before repository filtering and duplicate links deduplicated. Contradictory tracker, host, URL, scope, or key values fail closed. Unmanaged threads can link multiple issues and block duplicate dispatch. Only explicitly managed threads can be repaired, resumed, or archived, including direct `compute/3` calls. Missing ownership defaults to unmanaged. Unambiguous legacy full-title references remain blockers.
+- **Ownership**: Each new launch begins with `SYMPHONY_T3_RUN_V1 ` and a JSON object containing `issue_ref` and `client_request_id`, followed by the complete rendered workflow prompt. The snapshot producer verifies that immutable marker, or an older complete Symphony BRIEF, and copies its full reference into `issue_ref` with `managed: true`. Conflicting native links stop the snapshot. Custom workflow bodies need no ownership wording.
 - **Stateless `resume_unclaimed` guard**: When an open issue in a `resume` state (`Rework`) has no `running`/`error` blocker and its selected `idle` thread has `updated_at > issue.status_updated_at`, `plan` emits a `report` action with `reason: "resume_unclaimed"` instead of re-sending `resume`, without consuming a concurrency slot.
 - **Ready-to-execute `tool_calls`**: Every returned action includes `tool_calls` (`[{"tool": "...", "arguments": {...}}]`):
-  - `dispatch`: renders the `WORKFLOW.md` prompt inline and emits `t3_thread_launch` (with `workspaceStrategy` and optional `baseRef`, `modelSelection`, and `projectId`) followed by `link_issue` (`{"threadId": "$launched.threadId", "url": ...}` plus optional `projectId`).
+  - `dispatch`: emits both `launch_title` (`"[owner/repo#N]"`) and compact `title` (`"K-81 · ..."` or `"#81 · ..."`), renders the `WORKFLOW.md` prompt inline, and returns a 3-step `tool_calls` chain: (1) `t3_thread_launch` (using temporary `launch_title` `"[owner/repo#N]"` so a crash before `link_issue` is still recovered on the next tick via title fallback, plus `workspaceStrategy` and optional `baseRef`, `modelSelection`, and `projectId`), (2) `link_issue` (`{"threadId": "$launched.threadId", "url": ...}` plus optional `projectId`), and (3) `t3_thread_update` (`{"threadId": "$launched.threadId", "action": "rename", "title": ..., "clientRequestId": "rename:..."}`) executed after `link_issue` succeeds.
+  - `repair`: for a verified managed exact temporary title, attach a missing issue link before renaming, or rename an already-linked thread. Infrastructure links do not suppress a verified repair. Rework and terminal unlinked Runs report `repair_deferred` with the thread ID. Multiple verified candidates report `ambiguous_repair`. Stop on failure and re-read before the next tick.
   - `resume`: emits `t3_thread_send` (`mode: "queue"`) instructing the Run to claim `In Progress` before editing code and move to `In Review` afterward.
   - `release`: emits `t3_thread_organize` (`action: "archive"`).
-  - `report`: emits `tool_calls: []` for operator Inbox reporting (`thread_error`, `missing_thread_for_resume`, `orphan_thread_error`, `dispatch_thread_idle`, `resume_unclaimed`).
+  - `report`: emits `tool_calls: []` for operator Inbox reporting (`thread_error`, `missing_thread_for_resume`, `orphan_thread_error`, `dispatch_thread_idle`, `resume_unclaimed`, `repair_deferred`, `ambiguous_repair`).
 
 `prompt <owner/repo#number> [--attempt N]` remains available for manual inspection and retry prompt rendering.
 
@@ -123,3 +128,5 @@ Run the full validation suite (formatting, warnings-as-errors compile, public `@
 cd t3
 MISE_TRUSTED_CONFIG_PATHS="$PWD" mise exec -- make all
 ```
+
+Renaming changes `updatedAt`. The Rework guard remains conservative and may report `resume_unclaimed` after a rename even if no later run occurred; inspect the actual latest run completion time before deciding. No transaction or multi-machine compare-and-swap is implied.
