@@ -79,6 +79,13 @@ defmodule SymphonyT3.PlanTest do
           %{"tracker" => "github", "host" => "github.com ", "scope" => "Acme/PowerAgent", "key" => "81"},
           %{"tracker" => " github", "host" => "github.com", "scope" => "Acme/PowerAgent", "key" => "81"},
           %{"tracker" => "linear", "host" => "linear.app", "url" => "https://linear.app/"},
+          %{
+            "tracker" => "linear",
+            "host" => "linear.app",
+            "scope" => "team",
+            "key" => "ABC-1",
+            "url" => "https://linear.app:bad/issue/ABC-1"
+          },
           %{"tracker" => "linear", "host" => "linear.app", "scope" => "", "key" => "ABC-1"},
           %{"tracker" => "linear", "host" => "linear.app", "scope" => "team", "key" => nil}
         ] do
@@ -106,6 +113,8 @@ defmodule SymphonyT3.PlanTest do
           "https://github.com/Acme/PowerAgent?view=/issues/81",
           "https://github.com/Acme/PowerAgent#view=/issues/81",
           "https://github.com/Acme/PowerAgent/issues/81/extra",
+          "https://github.com:bad/Other/Project/issues/82",
+          "https://github.com:443x/Other/Project/issues/82",
           "https://user@github.com/Acme/PowerAgent/issues/81",
           "https://github.com:8443/Acme/PowerAgent/issues/81"
         ] do
@@ -113,8 +122,9 @@ defmodule SymphonyT3.PlanTest do
                Plan.parse_threads([Map.put(legacy, "issues", [%{"url" => url}])], config)
     end
 
-    for suffix <- ["", "?view=all", "#issuecomment-123", "?view=all#issuecomment-123"] do
-      url = "https://github.com/Acme/PowerAgent/issues/81" <> suffix
+    for base <- ["https://github.com", "https://github.com:443", "http://github.com:80"],
+        suffix <- ["", "?view=all", "#issuecomment-123", "?view=all#issuecomment-123"] do
+      url = base <> "/Acme/PowerAgent/issues/81" <> suffix
       assert {:ok, [thread]} = Plan.parse_threads([Map.put(legacy, "issues", [%{"url" => url}])], config)
       assert thread.issue_ref == "Acme/PowerAgent#81"
       assert Plan.compute([issue(81, "Todo")], [thread], config).actions == []

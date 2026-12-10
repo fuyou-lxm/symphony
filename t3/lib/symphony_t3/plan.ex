@@ -392,8 +392,9 @@ defmodule SymphonyT3.Plan do
   defp coherent_binding_host?(nil, _host), do: true
 
   defp coherent_binding_host?(url, host) when is_binary(url) do
-    case URI.parse(String.trim(url)) do
-      %URI{scheme: scheme, host: url_host, userinfo: nil} when scheme in ["https", "http"] and is_binary(url_host) ->
+    case URI.new(String.trim(url)) do
+      {:ok, %URI{scheme: scheme, host: url_host, userinfo: nil}}
+      when scheme in ["https", "http"] and is_binary(url_host) ->
         String.downcase(url_host) == String.downcase(host)
 
       _ ->
@@ -427,7 +428,7 @@ defmodule SymphonyT3.Plan do
   defp scoped_binding(_, _), do: :error
 
   defp github_url_ref(url) when is_binary(url) do
-    with %URI{scheme: scheme, host: host, port: port, userinfo: nil, path: path} <- URI.parse(String.trim(url)),
+    with {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: nil, path: path}} <- URI.new(String.trim(url)),
          true <- scheme in ["https", "http"] and is_binary(host) and is_binary(path),
          true <- String.downcase(host) == "github.com" and port == URI.default_port(scheme),
          [_, owner, repo, number] <- Regex.run(~r/\A\/([^\/\s#?]+)\/([^\/\s#?]+)\/issues\/([1-9][0-9]*)\z/, path) do
