@@ -28,6 +28,10 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(skill_body, ~s({"type": "worktree"))
     assert String.contains?(skill_body, ~s(`action: "archive"`))
     assert String.contains?(skill_body, "resume_unclaimed")
+    assert String.contains?(skill_body, "binding_conflict")
+    assert String.contains?(skill_body, ~s(`createdBy == "user"` / `creationSource == "web"`))
+    assert String.contains?(skill_body, "do NOT filter out `settled: true`")
+    assert String.contains?(skill_body, "do not skip candidates with empty `issues`")
 
     assert String.contains?(
              skill_body,

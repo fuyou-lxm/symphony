@@ -31,7 +31,9 @@ defmodule SymphonyT3.Plan do
           required(:status) => String.t(),
           required(:issue_ref) => String.t(),
           required(:managed) => boolean(),
-          optional(:updated_at) => DateTime.t() | nil
+          optional(:updated_at) => DateTime.t() | nil,
+          optional(:repair) => :link | :rename,
+          optional(:conflict) => :missing_primary_link
         }
 
   @type tool_call :: %{
@@ -85,27 +87,35 @@ defmodule SymphonyT3.Plan do
     archived_counts =
       archived_threads |> Enum.filter(&managed?/1) |> Enum.frequencies_by(& &1.issue_ref)
 
+    owned_threads = Enum.filter(active_threads, &managed?/1)
+    {conflicted_threads, healthy_owned} = Enum.split_with(owned_threads, &conflicted?/1)
+
     running_count =
-      active_threads
-      |> Enum.filter(&(&1.status == "running" and managed?(&1)))
+      owned_threads
+      |> Enum.filter(&(&1.status == "running"))
       |> Enum.uniq_by(& &1.thread_id)
       |> length()
 
     initial_slots = max(0, config.max_concurrent_agents - running_count)
-    threads_by_ref = Enum.group_by(active_threads, & &1.issue_ref)
-    owned_threads = Enum.filter(active_threads, &managed?/1)
     owned_by_ref = Enum.group_by(owned_threads, & &1.issue_ref)
-    linked_by_ref = owned_threads |> Enum.reject(&(Map.get(&1, :repair) == :link)) |> Enum.group_by(& &1.issue_ref)
+    conflicted_refs = MapSet.new(conflicted_threads, & &1.issue_ref)
+
+    linked_by_ref =
+      healthy_owned
+      |> Enum.reject(&(Map.get(&1, :repair) == :link or MapSet.member?(conflicted_refs, &1.issue_ref)))
+      |> Enum.group_by(& &1.issue_ref)
+
     sorted_issues = Enum.sort_by(issues, & &1.number)
 
     release_actions = build_release_actions(sorted_issues, linked_by_ref, config)
-    report_actions = build_report_actions(sorted_issues, owned_threads, owned_by_ref, config)
+    conflict_reports = build_conflict_reports(conflicted_threads)
+    report_actions = conflict_reports ++ build_report_actions(sorted_issues, healthy_owned, owned_by_ref, config)
 
     {resume_actions, slots_after_resume, skipped_resume} =
       build_resume_actions(sorted_issues, owned_by_ref, config, initial_slots)
 
     {dispatch_actions, final_slots, skipped_dispatch} =
-      build_dispatch_actions(sorted_issues, threads_by_ref, archived_counts, config, slots_after_resume)
+      build_dispatch_actions(sorted_issues, owned_by_ref, archived_counts, config, slots_after_resume)
 
     {repair_actions, repair_reports} = build_repair_actions(sorted_issues, owned_by_ref, config)
 
@@ -129,6 +139,7 @@ defmodule SymphonyT3.Plan do
   end
 
   defp managed?(thread), do: Map.get(thread, :managed, false) == true
+  defp conflicted?(thread), do: not is_nil(Map.get(thread, :conflict))
 
   @spec format_short_title(map(), Config.t()) :: String.t()
   def format_short_title(%{number: number} = issue, %Config{} = config) when is_integer(number) do
@@ -198,19 +209,20 @@ defmodule SymphonyT3.Plan do
     with {:ok, status} <- parse_thread_status(Map.get(entry, "status"), thread_id),
          {:ok, updated_at} <- parse_thread_updated_at(entry, thread_id),
          {:ok, managed} <- parse_managed(entry, thread_id),
-         {:ok, {refs, repair}} <- resolve_thread_issue_ref(entry, config, thread_id, managed) do
+         {:ok, {refs, repair, conflict}} <- resolve_thread_issue_ref(entry, config, thread_id, managed) do
       threads =
         Enum.map(refs, fn ref ->
-          thread_record(thread_id, status, ref, updated_at, managed, repair)
+          thread_record(thread_id, status, ref, updated_at, managed, repair, conflict)
         end)
 
       {:keep, threads, next_seen}
     end
   end
 
-  defp thread_record(thread_id, status, ref, updated_at, managed, repair) do
-    thread = %{thread_id: thread_id, status: status, issue_ref: ref, updated_at: updated_at, managed: managed}
-    if repair, do: Map.put(thread, :repair, repair), else: thread
+  defp thread_record(thread_id, status, ref, updated_at, managed, repair, conflict) do
+    %{thread_id: thread_id, status: status, issue_ref: ref, updated_at: updated_at, managed: managed}
+    |> maybe_put_arg(:repair, repair)
+    |> maybe_put_arg(:conflict, conflict)
   end
 
   defp parse_managed(entry, thread_id) do
@@ -320,25 +332,10 @@ defmodule SymphonyT3.Plan do
     with {:ok, explicit} <- extract_dual_optional_string(entry, "issue_ref", "issueRef", details),
          {:ok, issues} <- extract_optional_issues(entry, managed, details),
          :ok <- validate_optional_title(title, details),
-         {:ok, identities} <- native_refs(issues, details),
-         {:ok, refs} <-
-           reconcile_refs(explicit, identities, title, config, managed, details),
-         :ok <- validate_unlinked_run(managed, issues, title, refs, details) do
-      temporary = managed and length(refs) == 1 and title == "[#{hd(refs)}]"
-      repair = repair_kind(temporary, issues)
-      {:ok, {refs, repair}}
+         {:ok, identities} <- native_refs(issues, details) do
+      reconcile_refs(explicit, identities, title, config, managed, details)
     end
   end
-
-  defp repair_kind(false, _issues), do: nil
-  defp repair_kind(true, []), do: :link
-  defp repair_kind(true, _issues), do: :rename
-
-  defp validate_unlinked_run(true, [], title, [ref], details) do
-    if title == "[#{ref}]", do: :ok, else: binding_error("Unlinked managed Run requires exact temporary title", details)
-  end
-
-  defp validate_unlinked_run(_, _, _, _, _), do: :ok
 
   defp extract_optional_issues(%{"issues" => issues}, _managed, _details) when is_list(issues), do: {:ok, issues}
   defp extract_optional_issues(entry, false, _details) when not is_map_key(entry, "issues"), do: {:ok, []}
@@ -453,36 +450,98 @@ defmodule SymphonyT3.Plan do
   defp reconcile_refs(explicit, identities, title, config, managed, details) do
     native = Enum.uniq(identities)
     explicit_ref = canonical_ref(explicit)
-
-    title_ref =
-      case IssueRef.extract_from_title(title) do
-        {:ok, ref} -> String.downcase(ref)
-        :error -> nil
-      end
+    title_ref = extract_title_ref(title)
 
     cond do
       malformed_explicit?(explicit) ->
         {:error, :invalid_threads, "Malformed explicit issue binding", details}
 
-      managed and length(native) > 1 ->
+      managed and is_binary(explicit_ref) ->
+        reconcile_explicit_managed(explicit_ref, title_ref, native, title, config, details)
+
+      managed ->
+        reconcile_implicit_managed(title_ref, native, title, config, details)
+
+      true ->
+        reconcile_unmanaged(explicit_ref, title_ref, native, config, details)
+    end
+  end
+
+  defp extract_title_ref(title) do
+    case IssueRef.extract_from_title(title) do
+      {:ok, ref} -> String.downcase(ref)
+      :error -> nil
+    end
+  end
+
+  defp reconcile_explicit_managed(explicit_ref, title_ref, native, title, config, details) do
+    cond do
+      different_refs?(explicit_ref, title_ref) ->
+        binding_error("Conflicting issue bindings for thread", details)
+
+      match = parse_matching_ref(explicit_ref, config) ->
+        resolve_explicit_managed_state(match, explicit_ref in native, temporary_title?(title, match))
+
+      true ->
+        binding_error("Managed thread has no matching issue identity", details)
+    end
+  end
+
+  defp resolve_explicit_managed_state(match, true, true), do: {:ok, {[match], :rename, nil}}
+  defp resolve_explicit_managed_state(match, true, false), do: {:ok, {[match], nil, nil}}
+  defp resolve_explicit_managed_state(match, false, true), do: {:ok, {[match], :link, nil}}
+  defp resolve_explicit_managed_state(match, false, false), do: {:ok, {[match], nil, :missing_primary_link}}
+
+  defp reconcile_implicit_managed(title_ref, native, title, config, details) do
+    cond do
+      length(native) > 1 ->
         binding_error("Multiple issue bindings for managed thread", details)
 
-      binding_conflict?(explicit_ref, title_ref, native, managed) ->
+      native_conflict?(title_ref, native) ->
         binding_error("Conflicting issue bindings for thread", details)
 
       true ->
         refs =
-          resolved_refs(explicit_ref, native, title_ref)
+          resolved_refs(nil, native, title_ref)
           |> Enum.map(&parse_matching_ref(&1, config))
           |> Enum.reject(&is_nil/1)
 
-        validate_resolved_refs(refs, managed, details)
+        finalize_implicit_managed(refs, native, title, details)
     end
   end
 
-  defp binding_conflict?(explicit, title, native, managed) do
-    native_conflict?(explicit, native) or different_refs?(explicit, title) or
-      (managed and native_conflict?(title, native))
+  defp finalize_implicit_managed([], _native, _title, details),
+    do: binding_error("Managed thread has no matching issue identity", details)
+
+  defp finalize_implicit_managed([match], [], title, details) do
+    if temporary_title?(title, match) do
+      {:ok, {[match], :link, nil}}
+    else
+      binding_error("Unlinked managed Run requires exact temporary title", details)
+    end
+  end
+
+  defp finalize_implicit_managed([match], _native, title, _details) do
+    repair = if temporary_title?(title, match), do: :rename, else: nil
+    {:ok, {[match], repair, nil}}
+  end
+
+  defp temporary_title?(title, match) when is_binary(title),
+    do: String.downcase(title) == "[#{String.downcase(match)}]"
+
+  defp temporary_title?(_, _), do: false
+
+  defp reconcile_unmanaged(explicit_ref, title_ref, native, config, details) do
+    if native_conflict?(explicit_ref, native) or different_refs?(explicit_ref, title_ref) do
+      binding_error("Conflicting issue bindings for thread", details)
+    else
+      refs =
+        resolved_refs(explicit_ref, native, title_ref)
+        |> Enum.map(&parse_matching_ref(&1, config))
+        |> Enum.reject(&is_nil/1)
+
+      {:ok, {refs, nil, nil}}
+    end
   end
 
   defp native_conflict?(nil, _), do: false
@@ -497,11 +556,6 @@ defmodule SymphonyT3.Plan do
   defp resolved_refs(_explicit, [_ | _] = native, _title), do: Enum.filter(native, &is_binary/1)
   defp resolved_refs(explicit, [], _title) when is_binary(explicit), do: [explicit]
   defp resolved_refs(nil, [], title), do: List.wrap(title)
-
-  defp validate_resolved_refs([], true, details),
-    do: binding_error("Managed thread has no matching issue identity", details)
-
-  defp validate_resolved_refs(refs, _managed, _details), do: {:ok, refs}
 
   defp canonical_ref(ref) when ref in [nil, ""], do: nil
 
@@ -537,11 +591,13 @@ defmodule SymphonyT3.Plan do
 
   defp repair_action(%{repair: repair, thread_id: id}, issue, owned, config) do
     cond do
+      repair == :rename and closed_or_terminal?(issue, config) ->
+        []
+
       length(owned) > 1 ->
         [%{action: "report", issue_ref: issue.ref, thread_id: id, reason: "ambiguous_repair"}]
 
-      issue.issue_state == "OPEN" and role_for(issue, config) in [:dispatch, :in_progress, :hold] and
-          issue_matches_assignees?(issue, config) ->
+      repairable_issue?(issue, config) ->
         [
           %{
             action: "repair",
@@ -559,6 +615,11 @@ defmodule SymphonyT3.Plan do
       true ->
         []
     end
+  end
+
+  defp repairable_issue?(issue, config) do
+    issue.issue_state == "OPEN" and role_for(issue, config) in [:dispatch, :in_progress, :hold] and
+      issue_matches_assignees?(issue, config)
   end
 
   defp build_release_actions(sorted_issues, threads_by_ref, config) do
@@ -584,6 +645,17 @@ defmodule SymphonyT3.Plan do
     else
       []
     end
+  end
+
+  defp build_conflict_reports(conflicted_threads) do
+    Enum.map(conflicted_threads, fn thread ->
+      %{
+        action: "report",
+        issue_ref: thread.issue_ref,
+        thread_id: thread.thread_id,
+        reason: "binding_conflict"
+      }
+    end)
   end
 
   defp build_report_actions(sorted_issues, active_threads, threads_by_ref, config) do
@@ -617,7 +689,7 @@ defmodule SymphonyT3.Plan do
   defp report_for_open_issue(issue, attached, config) do
     error_reports =
       attached
-      |> Enum.filter(&(&1.status == "error"))
+      |> Enum.filter(&(&1.status == "error" and not conflicted?(&1)))
       |> Enum.map(fn thread ->
         %{
           action: "report",
@@ -653,7 +725,7 @@ defmodule SymphonyT3.Plan do
 
   defp dispatch_idle_reports(issue, attached, config) do
     if role_for(issue, config) == :dispatch and attached != [] and
-         Enum.all?(attached, &(&1.status == "idle" and not Map.has_key?(&1, :repair))) do
+         Enum.all?(attached, &(&1.status == "idle" and not Map.has_key?(&1, :repair) and not conflicted?(&1))) do
       [%{action: "report", issue_ref: issue.ref, thread_id: hd(attached).thread_id, reason: "dispatch_thread_idle"}]
     else
       []
@@ -701,7 +773,7 @@ defmodule SymphonyT3.Plan do
   defp classify_attached_resume_threads(_issue, []), do: :missing_thread
 
   defp classify_attached_resume_threads(issue, attached) do
-    has_blocker? = Enum.any?(attached, &(&1.status in ["running", "error"]))
+    has_blocker? = Enum.any?(attached, &(&1.status in ["running", "error"] or conflicted?(&1)))
     idle_thread = if has_blocker?, do: nil, else: Enum.find(attached, &resumable_owner?/1)
 
     case idle_thread do

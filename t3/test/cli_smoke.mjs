@@ -309,11 +309,23 @@ Broken {{ missing_var }}
         updatedAt: '2026-12-09T07:00:00.000Z',
       },
       {
+        threadId: 'thread-chat-blocker',
+        managed: false,
+        status: 'completed',
+        title: 'User discussion filing #1',
+        issues: [{ scope: 'Acme/PowerAgent', key: '1', url: 'https://github.com/Acme/PowerAgent/issues/1' }],
+        updatedAt: '2026-12-09T04:15:00.000Z',
+      },
+      {
         threadId: 'thread-2',
         managed: true,
         status: 'completed',
+        issue_ref: 'Acme/PowerAgent#2',
         title: '#2 · Rework PR',
-        issues: [{ scope: 'Acme/PowerAgent', key: '2', url: 'https://github.com/Acme/PowerAgent/issues/2' }],
+        issues: [
+          { scope: 'Acme/PowerAgent', key: '2', url: 'https://github.com/Acme/PowerAgent/issues/2' },
+          { scope: 'Acme/PowerAgent', key: '1', url: 'https://github.com/Acme/PowerAgent/issues/1' },
+        ],
         updatedAt: '2026-12-09T04:30:00.000Z',
       },
       {
@@ -484,6 +496,28 @@ Broken {{ missing_var }}
     ['report:Acme/PowerAgent#2:resume_unclaimed', 'dispatch:Acme/PowerAgent#1:']
   );
   assert.deepEqual(planUnclaimed.body.data.actions[0].tool_calls, []);
+
+  const conflictPayload = JSON.stringify({
+    currentThreadId: 'thread-orchestrator',
+    threads: [
+      {
+        threadId: 'thread-2-unlinked',
+        managed: true,
+        status: 'idle',
+        title: '#2 · Rework PR',
+        issueRef: 'Acme/PowerAgent#2',
+        issues: [],
+      },
+    ],
+  });
+
+  const planConflict = await runCli(['--workflow', workflowPath, 'plan', '--threads', '-'], conflictPayload);
+  assert.equal(planConflict.code, 0);
+  assert.deepEqual(
+    planConflict.body.data.actions.map((a) => `${a.action}:${a.issue_ref}:${a.reason ?? ''}`),
+    ['report:Acme/PowerAgent#2:binding_conflict', 'dispatch:Acme/PowerAgent#1:']
+  );
+  assert.deepEqual(planConflict.body.data.actions[0].tool_calls, []);
 
   const badPromptPlan = await runCli(['--workflow', badPromptWorkflowPath, 'plan', '--threads', '-'], '[]');
   assert.equal(badPromptPlan.code, 2);

@@ -53,7 +53,7 @@ defmodule SymphonyT3.PlanTest do
     }
   end
 
-  test "unlinked managed runs require the exact temporary full title" do
+  test "unlinked renamed managed runs with explicit ref isolate into binding_conflict while unattributed ones fail fast" do
     config = build_config()
 
     for title <- ["K-81 · Task", "[Acme/PowerAgent#81] Task", nil] do
@@ -66,8 +66,267 @@ defmodule SymphonyT3.PlanTest do
         "title" => title
       }
 
-      assert {:error, :ambiguous_binding, _, %{thread_id: "unlinked"}} = Plan.parse_threads([run], config)
+      assert {:ok,
+              [
+                %{
+                  thread_id: "unlinked",
+                  issue_ref: "Acme/PowerAgent#81",
+                  managed: true,
+                  conflict: :missing_primary_link
+                } = thread
+              ]} =
+               Plan.parse_threads([run], config)
+
+      result = Plan.compute([issue(81, "Todo"), issue(82, "Todo")], [thread], config)
+
+      assert [
+               %{action: "report", issue_ref: "Acme/PowerAgent#81", thread_id: "unlinked", reason: "binding_conflict"},
+               %{action: "dispatch", issue_ref: "Acme/PowerAgent#82"}
+             ] = result.actions
     end
+
+    no_explicit = %{
+      "threadId" => "unlinked-no-ref",
+      "status" => "idle",
+      "managed" => true,
+      "issues" => [],
+      "title" => "[Acme/PowerAgent#81] Task"
+    }
+
+    assert {:error, :ambiguous_binding, _, %{thread_id: "unlinked-no-ref"}} =
+             Plan.parse_threads([no_explicit], config)
+  end
+
+  test "managed run with verified explicit ref ignores secondary follow-up links and repairs missing primary link" do
+    config = build_config(3, %{"thread_title_prefix" => "K"})
+    primary = native_binding("Acme/PowerAgent", 195)
+    follow_up = native_binding("Acme/PowerAgent", 211)
+
+    foreign = %{
+      "tracker" => "linear",
+      "host" => "linear.app",
+      "scope" => "team",
+      "key" => "ABC-1",
+      "url" => "https://linear.app/team/issue/ABC-1"
+    }
+
+    renamed_run = %{
+      "threadId" => "run-195",
+      "title" => "K-195 · Restore search clicks",
+      "status" => "interrupted",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#195",
+      "issues" => [primary, follow_up, foreign]
+    }
+
+    assert {:ok, [thread]} = Plan.parse_threads([renamed_run], config)
+    assert thread.issue_ref == "Acme/PowerAgent#195"
+    assert thread.managed == true
+    refute Map.has_key?(thread, :repair)
+    refute Map.has_key?(thread, :conflict)
+
+    plan = Plan.compute([issue(195, "In Review"), issue(211, "Todo", title: "Follow-up test")], [thread], config)
+    assert [%{action: "dispatch", issue_ref: "Acme/PowerAgent#211", title: "K-211 · Follow-up test"}] = plan.actions
+
+    temp_with_primary_and_followup = %{
+      renamed_run
+      | "title" => "[acme/poweragent#195]",
+        "issue_ref" => "https://github.com/acme/poweragent/issues/195"
+    }
+
+    assert {:ok, [%{repair: :rename}]} = Plan.parse_threads([temp_with_primary_and_followup], config)
+
+    temp_missing_primary = %{renamed_run | "title" => "[acme/poweragent#195]", "issues" => [follow_up]}
+    assert {:ok, [temp_thread]} = Plan.parse_threads([temp_missing_primary], config)
+    assert temp_thread.repair == :link
+    refute Map.has_key?(temp_thread, :conflict)
+
+    repair_plan =
+      Plan.compute([issue(195, "Todo", title: "Search clicks"), issue(211, "Todo")], [temp_thread], config)
+      |> Plan.attach_tool_calls(%{"Acme/PowerAgent#211" => "Prompt 211"}, config)
+
+    assert [
+             %{
+               action: "repair",
+               issue_ref: "Acme/PowerAgent#195",
+               link: true,
+               tool_calls: [%{tool: "link_issue", arguments: %{"threadId" => "run-195"}}, %{tool: "t3_thread_update"}]
+             },
+             %{action: "dispatch", issue_ref: "Acme/PowerAgent#211"}
+           ] = repair_plan.actions
+
+    assert {:error, :ambiguous_binding, _, %{thread_id: "run-195"}} =
+             Plan.parse_threads([%{renamed_run | "title" => "[Acme/PowerAgent#211]"}], config)
+
+    assert {:error, :ambiguous_binding, _, %{thread_id: "run-195"}} =
+             Plan.parse_threads([%{renamed_run | "issue_ref" => "other/repo#195"}], config)
+  end
+
+  test "isolated binding_conflict locks its issue, counts capacity, skips mutations, and never blocks healthy issues" do
+    config = build_config(2)
+
+    conflicted_running = %{
+      "threadId" => "t-195-run",
+      "title" => "K-195 · Unlinked primary",
+      "status" => "running",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#195",
+      "issues" => [native_binding("Acme/PowerAgent", 211)]
+    }
+
+    conflicted_error = %{
+      "threadId" => "t-196-err",
+      "title" => "K-196 · Errored unlinked",
+      "status" => "failed",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#196",
+      "issues" => []
+    }
+
+    conflicted_orphan_error = %{
+      "threadId" => "t-199-orphan-err",
+      "title" => "K-199 · Orphan errored unlinked",
+      "status" => "failed",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#199",
+      "issues" => []
+    }
+
+    conflicted_rework = %{
+      "threadId" => "t-197-rework",
+      "title" => "K-197 · Rework unlinked",
+      "status" => "idle",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#197",
+      "issues" => []
+    }
+
+    healthy_rework_peer = %{
+      "threadId" => "t-197-peer",
+      "title" => "K-197 · Peer",
+      "status" => "idle",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#197",
+      "issues" => [native_binding("Acme/PowerAgent", 197)]
+    }
+
+    conflicted_done = %{
+      "threadId" => "t-198-done",
+      "title" => "K-198 · Done unlinked",
+      "status" => "idle",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#198",
+      "issues" => []
+    }
+
+    done_rename_peer = %{
+      "threadId" => "t-198-peer",
+      "title" => "[Acme/PowerAgent#198]",
+      "status" => "idle",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#198",
+      "issues" => [native_binding("Acme/PowerAgent", 198)]
+    }
+
+    archived_conflicted = %{
+      "threadId" => "t-206-old",
+      "title" => "K-206 · Archived",
+      "status" => "archived",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#206",
+      "issues" => []
+    }
+
+    assert {:ok, threads} =
+             Plan.parse_threads(
+               [
+                 conflicted_running,
+                 conflicted_error,
+                 conflicted_orphan_error,
+                 conflicted_rework,
+                 healthy_rework_peer,
+                 conflicted_done,
+                 done_rename_peer,
+                 archived_conflicted
+               ],
+               config
+             )
+
+    issues = [
+      issue(195, "Todo"),
+      issue(196, "In Progress"),
+      issue(197, "Rework"),
+      issue(198, "Done"),
+      issue(206, "Todo"),
+      issue(211, "Todo")
+    ]
+
+    result = Plan.compute(issues, threads, config)
+
+    assert Enum.filter(result.actions, &(&1.action == "report")) == [
+             %{action: "report", issue_ref: "Acme/PowerAgent#195", thread_id: "t-195-run", reason: "binding_conflict"},
+             %{action: "report", issue_ref: "Acme/PowerAgent#196", thread_id: "t-196-err", reason: "binding_conflict"},
+             %{
+               action: "report",
+               issue_ref: "Acme/PowerAgent#197",
+               thread_id: "t-197-rework",
+               reason: "binding_conflict"
+             },
+             %{action: "report", issue_ref: "Acme/PowerAgent#198", thread_id: "t-198-done", reason: "binding_conflict"},
+             %{
+               action: "report",
+               issue_ref: "Acme/PowerAgent#199",
+               thread_id: "t-199-orphan-err",
+               reason: "binding_conflict"
+             }
+           ]
+
+    assert Enum.filter(result.actions, &(&1.action in ["release", "resume", "repair"])) == []
+
+    assert [%{action: "dispatch", issue_ref: "Acme/PowerAgent#206", client_request_id: "Acme/PowerAgent#206:re:1"}] =
+             Enum.filter(result.actions, &(&1.action == "dispatch"))
+
+    assert result.summary.running == 1
+    assert result.summary.available_slots_before == 1
+    assert result.summary.available_slots_after == 0
+    assert result.summary.dispatched == 1
+    assert result.summary.reported == 5
+    assert result.summary.skipped_capacity == 1
+
+    todo_conflict_with_repair = [
+      %{
+        thread_id: "t-220-conflict",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#220",
+        managed: true,
+        conflict: :missing_primary_link
+      },
+      %{
+        thread_id: "t-220-repair",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#220",
+        managed: true,
+        repair: :link,
+        conflict: nil
+      }
+    ]
+
+    conflict_repair_plan = Plan.compute([issue(220, "Todo")], todo_conflict_with_repair, config)
+
+    assert conflict_repair_plan.actions == [
+             %{
+               action: "report",
+               issue_ref: "Acme/PowerAgent#220",
+               thread_id: "t-220-repair",
+               reason: "ambiguous_repair"
+             },
+             %{
+               action: "report",
+               issue_ref: "Acme/PowerAgent#220",
+               thread_id: "t-220-conflict",
+               reason: "binding_conflict"
+             }
+           ]
   end
 
   test "foreign native observations must contain an identity before filtering" do
@@ -127,7 +386,11 @@ defmodule SymphonyT3.PlanTest do
       url = base <> "/Acme/PowerAgent/issues/81" <> suffix
       assert {:ok, [thread]} = Plan.parse_threads([Map.put(legacy, "issues", [%{"url" => url}])], config)
       assert thread.issue_ref == "Acme/PowerAgent#81"
-      assert Plan.compute([issue(81, "Todo")], [thread], config).actions == []
+      assert Plan.compute([issue(81, "Todo")], [thread], config).summary.dispatched == 1
+
+      managed_url = Map.merge(legacy, %{"managed" => true, "issues" => [%{"url" => url}]})
+      assert {:ok, [managed_thread]} = Plan.parse_threads([managed_url], config)
+      assert Plan.compute([issue(81, "Todo")], [managed_thread], config).summary.dispatched == 0
     end
   end
 
@@ -161,7 +424,7 @@ defmodule SymphonyT3.PlanTest do
 
     assert {:error, :ambiguous_binding, _, _} = Plan.parse_threads([%{run | "issues" => []}], config)
 
-    assert {:error, :ambiguous_binding, _, _} =
+    assert {:ok, [%{issue_ref: "Acme/PowerAgent#82", conflict: :missing_primary_link}]} =
              Plan.parse_threads([Map.put(run, "issueRef", "Acme/PowerAgent#82")], config)
 
     foreign = %{
@@ -179,14 +442,14 @@ defmodule SymphonyT3.PlanTest do
              Plan.parse_threads([%{run | "title" => "[Acme/PowerAgent#82]", "issues" => [binding]}], config)
   end
 
-  test "legacy blockers retain unknown references and reject contradictory full references" do
+  test "unmanaged threads retain unknown references without blocking dispatch and reject contradictory explicit refs" do
     config = build_config()
     legacy = %{"threadId" => "old", "title" => "[Acme/PowerAgent#81]", "status" => "running", "issues" => []}
 
     for ref <- [nil, "", "ENG-123"] do
       assert {:ok, [thread]} = Plan.parse_threads([Map.put(legacy, "issue_ref", ref)], config)
       assert thread.issue_ref == "Acme/PowerAgent#81"
-      assert Plan.compute([issue(81, "Todo")], [thread], config).summary.dispatched == 0
+      assert Plan.compute([issue(81, "Todo")], [thread], config).summary.dispatched == 1
     end
 
     assert {:error, :ambiguous_binding, _, _} =
@@ -243,6 +506,7 @@ defmodule SymphonyT3.PlanTest do
     linked = %{pending | "issues" => [native_binding("Acme/PowerAgent", 81)]}
     assert {:ok, [thread]} = Plan.parse_threads([linked], config)
     assert [%{action: "release"}] = Plan.compute([issue(81, "Done")], [thread], config).actions
+    assert Plan.compute([issue(81, "Backlog")], [thread], config).actions == []
   end
 
   test "parse_threads normalizes raw T3 statuses, URL refs, title fallback, and skips unrelated threads" do
@@ -343,7 +607,7 @@ defmodule SymphonyT3.PlanTest do
              Plan.parse_threads(snake_wrapper, config)
   end
 
-  test "native bindings protect identity and infrastructure links block dispatch without granting ownership" do
+  test "native bindings protect identity and unmanaged discussion or infra links never block dispatch or grant ownership" do
     config = build_config()
 
     binding = fn number ->
@@ -357,6 +621,7 @@ defmodule SymphonyT3.PlanTest do
     end
 
     infra = %{"threadId" => "infra", "status" => "running", "issues" => [binding.(81), binding.(82)]}
+    chat = %{"threadId" => "chat", "status" => "completed", "issues" => [binding.(84)]}
 
     owned = %{
       "threadId" => "run",
@@ -366,15 +631,30 @@ defmodule SymphonyT3.PlanTest do
       "issues" => [binding.(83), binding.(83)]
     }
 
-    assert {:ok, threads} = Plan.parse_threads([infra, owned], config)
-    assert Enum.map(threads, & &1.issue_ref) == ["Acme/PowerAgent#82", "Acme/PowerAgent#81", "Acme/PowerAgent#83"]
+    assert {:ok, threads} = Plan.parse_threads([infra, chat, owned], config)
 
-    assert %{actions: [], summary: %{running: 1}} =
-             Plan.compute([issue(81, "Todo"), issue(82, "Done"), issue(83, "Todo")], threads, config)
+    assert Enum.map(threads, & &1.issue_ref) == [
+             "Acme/PowerAgent#82",
+             "Acme/PowerAgent#81",
+             "Acme/PowerAgent#84",
+             "Acme/PowerAgent#83"
+           ]
+
+    result =
+      Plan.compute(
+        [issue(81, "Todo"), issue(82, "Done"), issue(83, "Todo"), issue(84, "Todo")],
+        threads,
+        config
+      )
+
+    assert [%{action: "dispatch", issue_ref: "Acme/PowerAgent#81"}] = result.actions
+    assert result.summary.running == 1
+    assert result.summary.dispatched == 1
+    assert result.summary.skipped_capacity == 1
 
     assert {:error, :ambiguous_binding, _, _} = Plan.parse_threads([Map.put(infra, "managed", true)], config)
 
-    assert {:error, :ambiguous_binding, _, _} =
+    assert {:ok, [%{issue_ref: "Acme/PowerAgent#84", conflict: :missing_primary_link}]} =
              Plan.parse_threads([Map.put(owned, "issueRef", "Acme/PowerAgent#84")], config)
 
     assert {:error, :invalid_threads, _, _} =
@@ -406,15 +686,18 @@ defmodule SymphonyT3.PlanTest do
     assert [%{client_request_id: "Acme/PowerAgent#81"}] = Plan.compute([issue(81, "Todo")], [thread], config).actions
   end
 
-  test "unmanaged infrastructure only blocks new dispatch and cannot suppress owned resumption" do
+  test "unmanaged infrastructure neither blocks new dispatch nor suppresses owned resumption" do
     config = build_config()
 
     threads = [
       %{thread_id: "run", issue_ref: "Acme/PowerAgent#81", status: "idle", updated_at: nil, managed: true},
-      %{thread_id: "other", issue_ref: "Acme/PowerAgent#81", status: "running", updated_at: nil, managed: false}
+      %{thread_id: "other", issue_ref: "Acme/PowerAgent#81", status: "running", updated_at: nil, managed: false},
+      %{thread_id: "chat", issue_ref: "Acme/PowerAgent#82", status: "idle", updated_at: nil, managed: false}
     ]
 
-    assert Plan.compute([issue(81, "Rework")], threads, config).summary.resumed == 1
+    result = Plan.compute([issue(81, "Rework"), issue(82, "Todo")], threads, config)
+    assert result.summary.resumed == 1
+    assert result.summary.dispatched == 1
   end
 
   test "invalid managed flag and malformed or URL-only bindings are handled" do
