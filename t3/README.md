@@ -88,6 +88,8 @@ Every command writes a single-line JSON envelope to `stdout` and redirects Logge
 
 ### `plan --threads <path|->`
 
+Native tracker and host tokens cannot contain whitespace. Foreign trackers require non-empty `scope` and `key`; URL-only observations are supported only for validated GitHub Issue URLs.
+
 - **Input**: Pass a JSON file path or `-` to read from `stdin`. Accepts either a JSON array `[...]` or a raw `t3_thread_list` response object `{"currentThreadId": "...", "threads": [...]}` (automatically excluding any thread matching `currentThreadId`).
 - **Thread fields**: Accepts `thread_id` / `threadId`, `issue_ref` / `issueRef`, `updated_at` / `updatedAt`, and an `issues` array from `list_thread_issues`. Managed Runs require a complete array observation, including `[]` for an unlinked Run. Full GitHub identities are validated before repository filtering and duplicate links deduplicated. Contradictory tracker, host, URL, scope, or key values fail closed. Unmanaged threads can link multiple issues and block duplicate dispatch. Only explicitly managed threads can be repaired, resumed, or archived, including direct `compute/3` calls. Missing ownership defaults to unmanaged. Unambiguous legacy full-title references remain blockers.
 - **Ownership**: Each new launch begins with `SYMPHONY_T3_RUN_V1 ` and a JSON object containing `issue_ref` and `client_request_id`, followed by the complete rendered workflow prompt. The snapshot producer verifies that immutable marker, or an older complete Symphony BRIEF, and copies its full reference into `issue_ref` with `managed: true`. Conflicting native links stop the snapshot. Custom workflow bodies need no ownership wording.

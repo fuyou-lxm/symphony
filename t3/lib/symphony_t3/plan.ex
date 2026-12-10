@@ -363,7 +363,7 @@ defmodule SymphonyT3.Plan do
     host = Map.get(issue, "host", "github.com")
     url = Map.get(issue, "url")
 
-    with true <- binding_text?(tracker) and binding_text?(host),
+    with true <- binding_token?(tracker) and binding_token?(host),
          true <- coherent_binding_host?(url, host),
          true <- String.downcase(host) != "github.com" or String.downcase(tracker) == "github" do
       if String.downcase(tracker) == "github" and String.downcase(host) == "github.com" do
@@ -379,9 +379,10 @@ defmodule SymphonyT3.Plan do
   defp native_ref(_), do: :error
 
   defp binding_text?(value), do: is_binary(value) and String.trim(value) != ""
+  defp binding_token?(value), do: binding_text?(value) and not Regex.match?(~r/\s/u, value)
 
   defp foreign_binding(tracker, host, url, scope, key) do
-    if is_binary(url) or (binding_text?(scope) and binding_text?(key)) do
+    if binding_text?(scope) and binding_text?(key) do
       {:ok, {:foreign, String.downcase(tracker), String.downcase(host), url, scope, key}}
     else
       :error

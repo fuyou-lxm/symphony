@@ -76,6 +76,9 @@ defmodule SymphonyT3.PlanTest do
     for binding <- [
           %{"tracker" => "", "host" => ""},
           %{"tracker" => "linear", "host" => "linear.app"},
+          %{"tracker" => "github", "host" => "github.com ", "scope" => "Acme/PowerAgent", "key" => "81"},
+          %{"tracker" => " github", "host" => "github.com", "scope" => "Acme/PowerAgent", "key" => "81"},
+          %{"tracker" => "linear", "host" => "linear.app", "url" => "https://linear.app/"},
           %{"tracker" => "linear", "host" => "linear.app", "scope" => "", "key" => "ABC-1"},
           %{"tracker" => "linear", "host" => "linear.app", "scope" => "team", "key" => nil}
         ] do
@@ -128,7 +131,14 @@ defmodule SymphonyT3.PlanTest do
     assert {:error, :ambiguous_binding, _, _} =
              Plan.parse_threads([Map.put(run, "issueRef", "Acme/PowerAgent#82")], config)
 
-    foreign = %{"tracker" => "linear", "host" => "linear.app", "url" => "https://linear.app/team/issue/ABC-1"}
+    foreign = %{
+      "tracker" => "linear",
+      "host" => "linear.app",
+      "scope" => "team",
+      "key" => "ABC-1",
+      "url" => "https://linear.app/team/issue/ABC-1"
+    }
+
     assert {:ok, []} = Plan.parse_threads([%{run | "managed" => false, "issues" => [foreign]}], config)
     assert {:error, :ambiguous_binding, _, _} = Plan.parse_threads([%{run | "issues" => [foreign]}], config)
 
