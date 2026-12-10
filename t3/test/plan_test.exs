@@ -98,6 +98,29 @@ defmodule SymphonyT3.PlanTest do
              Plan.parse_threads([%{"threadId" => "foreign", "status" => "idle", "issues" => [foreign]}], config)
   end
 
+  test "GitHub URL-only identities use the URI path rather than query or fragment text" do
+    config = build_config()
+    legacy = %{"threadId" => "legacy", "title" => "[Acme/PowerAgent#81]", "status" => "running"}
+
+    for url <- [
+          "https://github.com/Acme/PowerAgent?view=/issues/81",
+          "https://github.com/Acme/PowerAgent#view=/issues/81",
+          "https://github.com/Acme/PowerAgent/issues/81/extra",
+          "https://user@github.com/Acme/PowerAgent/issues/81",
+          "https://github.com:8443/Acme/PowerAgent/issues/81"
+        ] do
+      assert {:error, :invalid_threads, _, _} =
+               Plan.parse_threads([Map.put(legacy, "issues", [%{"url" => url}])], config)
+    end
+
+    for suffix <- ["", "?view=all", "#issuecomment-123", "?view=all#issuecomment-123"] do
+      url = "https://github.com/Acme/PowerAgent/issues/81" <> suffix
+      assert {:ok, [thread]} = Plan.parse_threads([Map.put(legacy, "issues", [%{"url" => url}])], config)
+      assert thread.issue_ref == "Acme/PowerAgent#81"
+      assert Plan.compute([issue(81, "Todo")], [thread], config).actions == []
+    end
+  end
+
   test "managed observations reject contradictory and incomplete full identities before repository filtering" do
     config = build_config()
     binding = native_binding("Acme/PowerAgent", 81)
