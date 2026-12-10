@@ -43,6 +43,123 @@ defmodule SymphonyT3.PlanTest do
     }
   end
 
+  defp native_binding(repo, number) do
+    %{
+      "tracker" => "github",
+      "host" => "github.com",
+      "scope" => repo,
+      "key" => "#{number}",
+      "url" => "https://github.com/#{repo}/issues/#{number}"
+    }
+  end
+
+  test "managed observations reject contradictory and incomplete full identities before repository filtering" do
+    config = build_config()
+    binding = native_binding("Acme/PowerAgent", 81)
+
+    run = %{
+      "threadId" => "run",
+      "title" => "K-81 · Task",
+      "status" => "running",
+      "managed" => true,
+      "issues" => [binding]
+    }
+
+    for broken <- [
+          Map.put(binding, "host", "other.example"),
+          Map.put(binding, "tracker", "linear"),
+          Map.put(binding, "url", "not-a-url"),
+          Map.put(binding, "url", 123)
+        ] do
+      assert {:error, :invalid_threads, _, _} = Plan.parse_threads([%{run | "issues" => [broken]}], config)
+    end
+
+    for broken <- [Map.delete(run, "issues"), %{run | "issues" => nil}] do
+      assert {:error, :invalid_threads, _, _} = Plan.parse_threads([broken], config)
+    end
+
+    assert {:error, :ambiguous_binding, _, _} =
+             Plan.parse_threads([%{run | "issues" => [binding, native_binding("other/repo", 82)]}], config)
+
+    assert {:error, :ambiguous_binding, _, _} = Plan.parse_threads([%{run | "issues" => []}], config)
+
+    assert {:error, :ambiguous_binding, _, _} =
+             Plan.parse_threads([Map.put(run, "issueRef", "Acme/PowerAgent#82")], config)
+
+    foreign = %{"tracker" => "linear", "host" => "linear.app", "url" => "https://linear.app/team/issue/ABC-1"}
+    assert {:ok, []} = Plan.parse_threads([%{run | "managed" => false, "issues" => [foreign]}], config)
+    assert {:error, :ambiguous_binding, _, _} = Plan.parse_threads([%{run | "issues" => [foreign]}], config)
+
+    assert {:error, :ambiguous_binding, _, _} =
+             Plan.parse_threads([%{run | "title" => "[Acme/PowerAgent#82]", "issues" => [binding]}], config)
+  end
+
+  test "legacy blockers retain unknown references and reject contradictory full references" do
+    config = build_config()
+    legacy = %{"threadId" => "old", "title" => "[Acme/PowerAgent#81]", "status" => "running", "issues" => []}
+
+    for ref <- [nil, "", "ENG-123"] do
+      assert {:ok, [thread]} = Plan.parse_threads([Map.put(legacy, "issue_ref", ref)], config)
+      assert thread.issue_ref == "Acme/PowerAgent#81"
+      assert Plan.compute([issue(81, "Todo")], [thread], config).summary.dispatched == 0
+    end
+
+    assert {:error, :ambiguous_binding, _, _} =
+             Plan.parse_threads([Map.put(legacy, "issue_ref", "other/repo#19")], config)
+  end
+
+  test "canonical repository names beginning with http remain full issue references" do
+    config = build_config(1, %{"repository" => "httpie/cli"})
+
+    run = %{
+      "threadId" => "http",
+      "title" => "K-81 · Task",
+      "status" => "running",
+      "managed" => true,
+      "issues" => [native_binding("httpie/cli", 81)]
+    }
+
+    assert {:ok, [thread]} = Plan.parse_threads([run], config)
+    assert thread.issue_ref == "httpie/cli#81"
+    assert Plan.compute([%{issue(81, "Todo") | ref: "httpie/cli#81"}], [thread], config).summary.dispatched == 0
+  end
+
+  test "public scheduler never infers ownership when managed is absent" do
+    config = build_config()
+    manual = %{thread_id: "manual", status: "idle", issue_ref: "Acme/PowerAgent#81", updated_at: nil}
+    assert Plan.compute([issue(81, "Done")], [manual], config).actions == []
+    result = Plan.compute([issue(81, "Rework")], [manual], config)
+    assert result.summary.resumed == 0
+    assert Enum.all?(result.actions, &(&1.action == "report"))
+  end
+
+  test "repair selects verified runs independently of infrastructure and reports deferred work" do
+    config = build_config()
+
+    pending = %{
+      "threadId" => "run",
+      "title" => "[Acme/PowerAgent#81]",
+      "status" => "idle",
+      "managed" => true,
+      "issues" => []
+    }
+
+    infra = %{"threadId" => "infra", "status" => "running", "issues" => [native_binding("Acme/PowerAgent", 81)]}
+    assert {:ok, threads} = Plan.parse_threads([pending, infra], config)
+    assert [%{action: "repair", thread_id: "run"}] = Plan.compute([issue(81, "Todo")], threads, config).actions
+
+    for state <- ["Rework", "Done", "Backlog"] do
+      result = Plan.compute([issue(81, state)], threads, config)
+      assert [%{action: "report", thread_id: "run", reason: "repair_deferred"}] = result.actions
+    end
+
+    assert {:ok, two} = Plan.parse_threads([pending, %{pending | "threadId" => "run-2"}], config)
+    assert Enum.all?(Plan.compute([issue(81, "Todo")], two, config).actions, &(&1.reason == "ambiguous_repair"))
+    linked = %{pending | "issues" => [native_binding("Acme/PowerAgent", 81)]}
+    assert {:ok, [thread]} = Plan.parse_threads([linked], config)
+    assert [%{action: "release"}] = Plan.compute([issue(81, "Done")], [thread], config).actions
+  end
+
   test "parse_threads normalizes raw T3 statuses, URL refs, title fallback, and skips unrelated threads" do
     config = build_config()
 
@@ -50,7 +167,6 @@ defmodule SymphonyT3.PlanTest do
       %{"thread_id" => "t-1", "status" => "queued", "issue_ref" => "acme/poweragent#10"},
       %{"thread_id" => "t-2", "status" => "completed", "title" => "[acme/poweragent#20] Add feature"},
       %{"thread_id" => "t-3", "status" => "failed", "issue_ref" => "https://github.com/acme/poweragent/issues/21"},
-      %{"thread_id" => "t-4", "status" => "waiting", "issue_ref" => "other/repo#9", "title" => "[Acme/PowerAgent#22]"},
       %{"thread_id" => "t-5", "status" => "preparing", "issue_ref" => "ENG-123", "title" => "[Acme/PowerAgent#23]"},
       %{"thread_id" => "t-6", "status" => "idle", "issue_ref" => "", "title" => "[other/repo#5] Ignored"},
       %{"thread_id" => "t-7", "status" => "running", "issue_ref" => "other/repo#9"},
@@ -62,7 +178,8 @@ defmodule SymphonyT3.PlanTest do
     assert Enum.map(threads, &Map.delete(&1, :managed)) == [
              %{thread_id: "t-1", status: "running", issue_ref: "Acme/PowerAgent#10", updated_at: nil},
              %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#20", updated_at: nil},
-             %{thread_id: "t-3", status: "error", issue_ref: "Acme/PowerAgent#21", updated_at: nil}
+             %{thread_id: "t-3", status: "error", issue_ref: "Acme/PowerAgent#21", updated_at: nil},
+             %{thread_id: "t-5", status: "running", issue_ref: "Acme/PowerAgent#23", updated_at: nil}
            ]
   end
 
@@ -195,7 +312,7 @@ defmodule SymphonyT3.PlanTest do
       "issues" => [Map.put(binding.(83), "tracker", "linear")]
     }
 
-    assert {:ok, []} = Plan.parse_threads([foreign], config)
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads([foreign], config)
   end
 
   test "archived unmanaged links do not change dispatch identity" do
@@ -204,7 +321,7 @@ defmodule SymphonyT3.PlanTest do
     assert [%{client_request_id: "Acme/PowerAgent#81"}] = Plan.compute([issue(81, "Todo")], [thread], config).actions
   end
 
-  test "unmanaged running issue owner prevents resuming a managed idle run" do
+  test "unmanaged infrastructure only blocks new dispatch and cannot suppress owned resumption" do
     config = build_config()
 
     threads = [
@@ -212,7 +329,7 @@ defmodule SymphonyT3.PlanTest do
       %{thread_id: "other", issue_ref: "Acme/PowerAgent#81", status: "running", updated_at: nil, managed: false}
     ]
 
-    assert Plan.compute([issue(81, "Rework")], threads, config).summary.resumed == 0
+    assert Plan.compute([issue(81, "Rework")], threads, config).summary.resumed == 1
   end
 
   test "invalid managed flag and malformed or URL-only bindings are handled" do
@@ -275,8 +392,7 @@ defmodule SymphonyT3.PlanTest do
     plan = Plan.compute([issue(81, "Todo")], [thread], config) |> Plan.attach_tool_calls(%{}, config)
     assert [%{action: "repair", tool_calls: [%{tool: "t3_thread_update"}]} | _] = plan.actions
     assert Enum.all?(Plan.compute([issue(81, "Rework")], [thread], config).actions, &(&1.action != "repair"))
-    assert {:ok, [thread]} = Plan.parse_threads([Map.delete(temp, "issues")], config)
-    refute Map.has_key?(thread, :repair)
+    assert {:error, :invalid_threads, _, _} = Plan.parse_threads([Map.delete(temp, "issues")], config)
     assert {:ok, [thread]} = Plan.parse_threads([%{linked | "title" => "manual"}], config)
     refute Map.has_key?(thread, :repair)
   end
@@ -418,8 +534,8 @@ defmodule SymphonyT3.PlanTest do
     ]
 
     threads = [
-      %{thread_id: "t-archived", status: "archived", issue_ref: "Acme/PowerAgent#10"},
-      %{thread_id: "t-existing", status: "running", issue_ref: "Acme/PowerAgent#20"}
+      %{managed: true, thread_id: "t-archived", status: "archived", issue_ref: "Acme/PowerAgent#10"},
+      %{managed: true, thread_id: "t-existing", status: "running", issue_ref: "Acme/PowerAgent#20"}
     ]
 
     result = Plan.compute(issues, threads, config)
@@ -476,15 +592,15 @@ defmodule SymphonyT3.PlanTest do
     ]
 
     threads = [
-      %{thread_id: "t-done-b", status: "idle", issue_ref: "Acme/PowerAgent#2"},
-      %{thread_id: "t-done-a", status: "idle", issue_ref: "Acme/PowerAgent#2"},
-      %{thread_id: "t-closed", status: "idle", issue_ref: "Acme/PowerAgent#1"},
-      %{thread_id: "t-err", status: "error", issue_ref: "Acme/PowerAgent#13"},
-      %{thread_id: "t-err-idle", status: "idle", issue_ref: "Acme/PowerAgent#13"},
-      %{thread_id: "t-rework-running", status: "running", issue_ref: "Acme/PowerAgent#14"},
-      %{thread_id: "t-5-z", status: "idle", issue_ref: "Acme/PowerAgent#5"},
-      %{thread_id: "t-5-a", status: "idle", issue_ref: "Acme/PowerAgent#5"},
-      %{thread_id: "t-7", status: "idle", issue_ref: "Acme/PowerAgent#7"}
+      %{managed: true, thread_id: "t-done-b", status: "idle", issue_ref: "Acme/PowerAgent#2"},
+      %{managed: true, thread_id: "t-done-a", status: "idle", issue_ref: "Acme/PowerAgent#2"},
+      %{managed: true, thread_id: "t-closed", status: "idle", issue_ref: "Acme/PowerAgent#1"},
+      %{managed: true, thread_id: "t-err", status: "error", issue_ref: "Acme/PowerAgent#13"},
+      %{managed: true, thread_id: "t-err-idle", status: "idle", issue_ref: "Acme/PowerAgent#13"},
+      %{managed: true, thread_id: "t-rework-running", status: "running", issue_ref: "Acme/PowerAgent#14"},
+      %{managed: true, thread_id: "t-5-z", status: "idle", issue_ref: "Acme/PowerAgent#5"},
+      %{managed: true, thread_id: "t-5-a", status: "idle", issue_ref: "Acme/PowerAgent#5"},
+      %{managed: true, thread_id: "t-7", status: "idle", issue_ref: "Acme/PowerAgent#7"}
     ]
 
     result = Plan.compute(issues, threads, config)
@@ -527,10 +643,10 @@ defmodule SymphonyT3.PlanTest do
     ]
 
     threads = [
-      %{thread_id: "t-1", status: "idle", issue_ref: "Acme/PowerAgent#1"},
-      %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#2"},
-      %{thread_id: "t-3-wedged", status: "idle", issue_ref: "Acme/PowerAgent#3"},
-      %{thread_id: "t-orphan", status: "error", issue_ref: "Acme/PowerAgent#999"}
+      %{managed: true, thread_id: "t-1", status: "idle", issue_ref: "Acme/PowerAgent#1"},
+      %{managed: true, thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#2"},
+      %{managed: true, thread_id: "t-3-wedged", status: "idle", issue_ref: "Acme/PowerAgent#3"},
+      %{managed: true, thread_id: "t-orphan", status: "error", issue_ref: "Acme/PowerAgent#999"}
     ]
 
     result = Plan.compute(issues, threads, config)
@@ -575,14 +691,62 @@ defmodule SymphonyT3.PlanTest do
     ]
 
     threads = [
-      %{thread_id: "t-1", status: "idle", issue_ref: "Acme/PowerAgent#1", updated_at: ~U[2026-12-09 10:05:00Z]},
-      %{thread_id: "t-2", status: "idle", issue_ref: "Acme/PowerAgent#2", updated_at: ~U[2026-12-09 10:00:00Z]},
-      %{thread_id: "t-3", status: "idle", issue_ref: "Acme/PowerAgent#3", updated_at: ~U[2026-12-09 09:55:00Z]},
-      %{thread_id: "t-4", status: "idle", issue_ref: "Acme/PowerAgent#4", updated_at: ~U[2026-12-09 10:05:00Z]},
-      %{thread_id: "t-5-err", status: "error", issue_ref: "Acme/PowerAgent#5", updated_at: ~U[2026-12-09 10:05:00Z]},
-      %{thread_id: "t-5-idle", status: "idle", issue_ref: "Acme/PowerAgent#5", updated_at: ~U[2026-12-09 10:05:00Z]},
-      %{thread_id: "t-6-run", status: "running", issue_ref: "Acme/PowerAgent#6", updated_at: ~U[2026-12-09 10:05:00Z]},
-      %{thread_id: "t-6-idle", status: "idle", issue_ref: "Acme/PowerAgent#6", updated_at: ~U[2026-12-09 10:05:00Z]}
+      %{
+        managed: true,
+        thread_id: "t-1",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#1",
+        updated_at: ~U[2026-12-09 10:05:00Z]
+      },
+      %{
+        managed: true,
+        thread_id: "t-2",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#2",
+        updated_at: ~U[2026-12-09 10:00:00Z]
+      },
+      %{
+        managed: true,
+        thread_id: "t-3",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#3",
+        updated_at: ~U[2026-12-09 09:55:00Z]
+      },
+      %{
+        managed: true,
+        thread_id: "t-4",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#4",
+        updated_at: ~U[2026-12-09 10:05:00Z]
+      },
+      %{
+        managed: true,
+        thread_id: "t-5-err",
+        status: "error",
+        issue_ref: "Acme/PowerAgent#5",
+        updated_at: ~U[2026-12-09 10:05:00Z]
+      },
+      %{
+        managed: true,
+        thread_id: "t-5-idle",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#5",
+        updated_at: ~U[2026-12-09 10:05:00Z]
+      },
+      %{
+        managed: true,
+        thread_id: "t-6-run",
+        status: "running",
+        issue_ref: "Acme/PowerAgent#6",
+        updated_at: ~U[2026-12-09 10:05:00Z]
+      },
+      %{
+        managed: true,
+        thread_id: "t-6-idle",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#6",
+        updated_at: ~U[2026-12-09 10:05:00Z]
+      }
     ]
 
     result = Plan.compute(issues, threads, config)
@@ -634,31 +798,40 @@ defmodule SymphonyT3.PlanTest do
     ]
 
     threads = [
-      %{thread_id: "t-2-wedged", status: "idle", issue_ref: "Acme/PowerAgent#2"},
+      %{managed: true, thread_id: "t-2-wedged", status: "idle", issue_ref: "Acme/PowerAgent#2"},
       %{
+        managed: true,
         thread_id: "t-4-unclaimed",
         status: "idle",
         issue_ref: "Acme/PowerAgent#4",
         updated_at: ~U[2026-12-09 10:05:00Z]
       },
-      %{thread_id: "t-5-idle", status: "idle", issue_ref: "Acme/PowerAgent#5", updated_at: ~U[2026-12-09 09:50:00Z]},
-      %{thread_id: "t-6-err", status: "error", issue_ref: "Acme/PowerAgent#6"},
-      %{thread_id: "t-7-done", status: "idle", issue_ref: "Acme/PowerAgent#7"},
-      %{thread_id: "t-8-closed", status: "idle", issue_ref: "Acme/PowerAgent#8"},
       %{
+        managed: true,
+        thread_id: "t-5-idle",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#5",
+        updated_at: ~U[2026-12-09 09:50:00Z]
+      },
+      %{managed: true, thread_id: "t-6-err", status: "error", issue_ref: "Acme/PowerAgent#6"},
+      %{managed: true, thread_id: "t-7-done", status: "idle", issue_ref: "Acme/PowerAgent#7"},
+      %{managed: true, thread_id: "t-8-closed", status: "idle", issue_ref: "Acme/PowerAgent#8"},
+      %{
+        managed: true,
         thread_id: "t-10-resume",
         status: "idle",
         issue_ref: "Acme/PowerAgent#10",
         updated_at: ~U[2026-12-09 09:50:00Z]
       },
       %{
+        managed: true,
         thread_id: "t-12-unclaimed",
         status: "idle",
         issue_ref: "Acme/PowerAgent#12",
         updated_at: ~U[2026-12-09 10:05:00Z]
       },
-      %{thread_id: "t-13-wedged", status: "idle", issue_ref: "Acme/PowerAgent#13"},
-      %{thread_id: "t-orphan", status: "error", issue_ref: "Acme/PowerAgent#999"}
+      %{managed: true, thread_id: "t-13-wedged", status: "idle", issue_ref: "Acme/PowerAgent#13"},
+      %{managed: true, thread_id: "t-orphan", status: "error", issue_ref: "Acme/PowerAgent#999"}
     ]
 
     result = Plan.compute(issues, threads, config)
@@ -807,12 +980,21 @@ defmodule SymphonyT3.PlanTest do
 
     assert String.contains?(res_no_next_args["message"], "3. Once verification passes, report completion in T3.")
 
+    launch_message = hd(disp.tool_calls).arguments["message"]
+    ["SYMPHONY_T3_RUN_V1 " <> marker, rendered] = String.split(launch_message, "\n\n", parts: 2)
+    assert rendered == "Rendered BRIEF for #4"
+
+    assert Jason.decode!(marker) == %{
+             "issue_ref" => "Acme/PowerAgent#4",
+             "client_request_id" => "Acme/PowerAgent#4:2026-12-09T10:00:00Z"
+           }
+
     assert disp.tool_calls == [
              %{
                tool: "t3_thread_launch",
                arguments: %{
                  "title" => "[Acme/PowerAgent#4]",
-                 "message" => "Rendered BRIEF for #4",
+                 "message" => launch_message,
                  "workspaceStrategy" => %{"type" => "worktree", "startFromOrigin" => true},
                  "clientRequestId" => "Acme/PowerAgent#4:2026-12-09T10:00:00Z"
                }

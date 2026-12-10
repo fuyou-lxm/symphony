@@ -383,6 +383,7 @@ Broken {{ missing_var }}
       {
         threadId: 'thread-2-err',
         managed: true,
+        issues: [{ scope: 'Acme/PowerAgent', key: '2' }],
         status: 'failed',
         title: '[Acme/PowerAgent#2] Teammate errored thread still reported',
         updatedAt: '2026-12-09T04:30:00.000Z',
@@ -392,6 +393,7 @@ Broken {{ missing_var }}
         managed: true,
         status: 'idle',
         issueRef: 'https://github.com/Acme/PowerAgent/issues/3',
+        issues: [{ scope: 'Acme/PowerAgent', key: '3' }],
         updatedAt: '2026-12-09T05:00:00.000Z',
       },
     ],
@@ -462,6 +464,7 @@ Broken {{ missing_var }}
         managed: true,
         status: 'idle',
         title: '[Acme/PowerAgent#2] Rework PR',
+        issues: [{ scope: 'Acme/PowerAgent', key: '2' }],
         updatedAt: '2026-12-09T05:30:00.000Z',
       },
       {
@@ -469,6 +472,7 @@ Broken {{ missing_var }}
         managed: true,
         status: 'archived',
         issueRef: 'Acme/PowerAgent#3',
+        issues: [{ scope: 'Acme/PowerAgent', key: '3' }],
       },
     ],
   });

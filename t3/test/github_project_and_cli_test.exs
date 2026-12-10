@@ -764,6 +764,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
           "thread_id" => "t-30",
           "status" => "idle",
           "managed" => true,
+          "issues" => [%{"scope" => "Acme/PowerAgent", "key" => "30"}],
           "title" => "[Acme/PowerAgent#30] Old closed work"
         },
         %{"thread_id" => "t-20", "status" => "running", "issue_ref" => "Acme/PowerAgent#20"}
@@ -774,6 +775,19 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     expected_prompt =
       "Execute lead skill for https://github.com/Acme/PowerAgent/issues/10 (Acme/PowerAgent#10) attempt="
+
+    launch_message =
+      plan.actions |> List.last() |> Map.fetch!(:tool_calls) |> hd() |> Map.fetch!(:arguments) |> Map.fetch!("message")
+
+    [marker, rendered_prompt] = String.split(launch_message, "\n\n", parts: 2)
+    assert "SYMPHONY_T3_RUN_V1 " <> ownership = marker
+
+    assert Jason.decode!(ownership) == %{
+             "issue_ref" => "Acme/PowerAgent#10",
+             "client_request_id" => "Acme/PowerAgent#10:2026-12-09T03:00:00Z"
+           }
+
+    assert rendered_prompt == expected_prompt
 
     assert plan.actions == [
              %{
@@ -798,7 +812,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
                    tool: "t3_thread_launch",
                    arguments: %{
                      "title" => "[Acme/PowerAgent#10]",
-                     "message" => expected_prompt,
+                     "message" => launch_message,
                      "workspaceStrategy" => %{"type" => "worktree", "startFromOrigin" => true},
                      "clientRequestId" => "Acme/PowerAgent#10:2026-12-09T03:00:00Z"
                    }
