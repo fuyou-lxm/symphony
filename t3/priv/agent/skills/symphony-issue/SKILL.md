@@ -1,20 +1,21 @@
 ---
 name: symphony-issue
-description: File standardized GitHub Issues into a Symphony Project V2 board using technical-writing and unslop rules, and optionally adopt the current ad-hoc T3 thread into the Symphony lifecycle. Use when filing a new issue or handing an already-implemented thread into Symphony.
+description: File standardized GitHub Issues into a Symphony Project V2 board using technical-writing and unslop rules, supporting 提单 (new work), 补单 (lightweight post-work backfill, default after implementation), and optional 托管 (handing the thread into Symphony management).
 ---
 
-# File and adopt a Symphony issue
+# File or backfill a Symphony issue
 
-Use this guide to create a GitHub Issue on the Symphony Project V2 board, or to hand an already-implemented ad-hoc T3 thread into Symphony management.
+Use this guide to file a new GitHub Issue (`提单`) or backfill an issue after finishing work in an ad-hoc T3 thread (`补单`), with optional Symphony management (`托管`).
 
 Read the `technical-writing` and `unslop` skills before drafting the issue body.
 
 ## Pick the mode first
 
-Choose one mode before writing the body:
+Choose one mode from the user request and thread state before drafting:
 
-- **Mode 1: New work for later dispatch.** Use this mode when you investigated a problem or scoped a task and want Symphony to launch a fresh Lead worktree. Draft the body with **Template A**. Set `--status Todo` when the work is ready, or `--status Backlog` when information or a decision is missing. Link the issue with `link_issue`. Do not add this thread to the `Symphony` group.
-- **Mode 2: Hand-in after ad-hoc implementation.** Use this mode when you already wrote the code or opened a pull request in this thread. Draft the body with **Template B**. Set `--status "In Review"` for review, or `--status "Test"` after merge. Include label `triage:follow-up`, and run the in-place adoption steps below so Symphony resumes this thread on `Rework` and archives it on `Done`.
+- **提单 (New work for later dispatch).** Use this mode when the user asks for `提单`, or when the thread only investigated a problem without code changes. Draft the body with **Template A**. Set `--status Todo` when the work is ready, or `--status Backlog` when information or a decision is missing. Link the issue with `link_issue`. Do not rename the thread or add it to the `Symphony` group.
+- **补单 (Lightweight backfill, default after implementation).** Use this mode when the user asks for `补单`, or runs `$symphony-issue` after already writing code or opening a pull request in this thread. Draft the body with **Template B**. Set `--status "In Review"` for review, `--status "Test"` after merge, or `--status "Done"` if already verified. Include label `triage:follow-up`, link the issue with `link_issue`, and return the completion handoff below. Do not rename the thread or add it to the `Symphony` group unless the user explicitly asks for `托管`.
+- **补单 + 托管 (Optional Symphony management).** Run the extra management steps at the end only when the user explicitly says `托管` (for example `$symphony-issue 托管` or `$symphony-issue 补单 托管`). That tells Symphony to resume this thread on `Rework` and archive it on `Done` or issue close.
 
 ## Check for duplicates before filing
 
@@ -36,7 +37,7 @@ Run `symphony-t3 --workflow /abs/path/to/WORKFLOW.md issues list --all` (or `lis
 
 ## Draft the body with one template
 
-### Template A (New work: `Todo` or `Backlog`)
+### Template A (提单: `Todo` or `Backlog`)
 
 ```markdown
 ## 现象与影响
@@ -55,7 +56,7 @@ List verified source paths, symbols, and minimal redacted logs. Mark unverified 
 3. Verification command: `<exact command>`
 ```
 
-### Template B (Hand-in after ad-hoc work: `In Review` or `Test`, with `triage:follow-up`)
+### Template B (补单: `In Review`, `Test`, or `Done`, with `triage:follow-up`)
 
 ```markdown
 ## 问题与背景
@@ -70,7 +71,7 @@ State why this change was needed in 1 to 3 factual sentences with concrete sympt
 - State any unverified scenarios explicitly.
 
 ## 后续关卡与边界
-- State the next gate (human review, merge, or post-merge test).
+- State the next gate (human review, merge, post-merge test, or done).
 - List out-of-scope follow-ups if any.
 ```
 
@@ -96,31 +97,31 @@ EOF
   ```bash
   /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue enroll "<ref>" --status "<status>"
   ```
+- In `补单` mode, if a pull request exists, verify that it references the new issue number.
 - Call `link_issue(url: data.url)`. If you work outside the target project, pass `projectId` to `link_issue`.
 
-## Adopt the current thread in place (Mode 2 only)
+## Hand thread to Symphony management (only when user asks for 托管)
 
-Run these steps only when this ad-hoc thread is the delivery Run for the new issue:
+Skip this section unless the user explicitly requested `托管`:
 
-1. If a pull request exists, verify that it references the new issue number.
-2. Confirm that `link_issue(url: data.url)` succeeded for this thread.
-3. Rename this thread to the formatted short title:
+1. Confirm that `link_issue(url: data.url)` succeeded for this thread.
+2. Rename this thread to the formatted short title:
    `t3_thread_update(action: "rename", title: data.short_title)`
-4. Find any existing `Symphony` thread group by paginating `t3_thread_list(includeSubagents: false, allProjects: true, limit: 100)` across every `cursor`. Reuse its `group.id` if found; otherwise generate a new UUID.
-5. If this thread already belongs to another group, remove it first with `t3_thread_group(action: "ungroup")`.
-6. Add this thread to the `Symphony` group:
+3. Find any existing `Symphony` thread group by paginating `t3_thread_list(includeSubagents: false, allProjects: true, limit: 100)` across every `cursor`. Reuse its `group.id` if found; otherwise generate a new UUID.
+4. If this thread already belongs to another group, remove it first with `t3_thread_group(action: "ungroup")`.
+5. Add this thread to the `Symphony` group:
    `t3_thread_group(action: "group", group: {id: "<group-id>", name: "Symphony"})`
 
-After you adopt this thread, Symphony recognizes it on the next tick, resumes it on `Rework`, and archives it on `Done` or issue close.
+After these steps, Symphony recognizes this thread on the next tick, resumes it on `Rework`, and archives it on `Done` or issue close.
 
 ## Return a completion handoff in T3
 
-After filing (and adopting in Mode 2), reply in the current T3 thread with a short handoff so the operator can act without opening GitHub first:
+After filing, reply in the current T3 thread with a short summary so the operator can act without opening GitHub first:
 
-- **Mode 1 (New work)**: Report the new issue reference and URL, the Project `Status`, the applied labels and assignee, and confirm that `link_issue` ran without adding the thread to the `Symphony` group.
-- **Mode 2 (Hand-in)**: Report these five items in order:
-  1. Issue reference, URL, and current Project `Status` (such as `In Review` or `Test`).
+- **提单**: Report the new issue reference and URL, the Project `Status`, the applied labels and assignee, and confirm that `link_issue` ran without adding the thread to the `Symphony` group.
+- **补单**: Report these items in order:
+  1. Issue reference, URL, and current Project `Status` (such as `In Review`, `Test`, or `Done`).
   2. Pull request URL (if created), branch name, and head commit SHA.
   3. Verification results and any unverified scenarios.
-  4. Adoption status: `link_issue` attached, thread renamed to `data.short_title`, and thread placed in the `Symphony` group.
-  5. Next human gate (review, merge, or post-merge verification) or any open blocker.
+  4. Next human gate (review, merge, post-merge verification, or none if done).
+  5. Only if `托管` was requested: confirm thread rename (`data.short_title`) and membership in the `Symphony` group.

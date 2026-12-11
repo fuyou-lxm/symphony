@@ -52,6 +52,9 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(issue_body, ~s(name: "Symphony"))
     assert String.contains?(issue_body, "Return a completion handoff in T3")
     assert String.contains?(issue_body, "Next human gate")
+    assert String.contains?(issue_body, "提单")
+    assert String.contains?(issue_body, "补单")
+    assert String.contains?(issue_body, "托管")
 
     assert String.contains?(
              skill_body,
