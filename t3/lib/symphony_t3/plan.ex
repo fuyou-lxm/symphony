@@ -853,7 +853,12 @@ defmodule SymphonyT3.Plan do
   end
 
   defp dispatchable?(issue, attached, config) do
-    attached == [] and open_matching_role?(issue, config, :dispatch)
+    attached == [] and open_matching_role?(issue, config, :dispatch) and
+      not issue_excluded_by_labels?(issue, config)
+  end
+
+  defp issue_excluded_by_labels?(issue, config) do
+    Config.excluded_by_labels?(config, List.wrap(Map.get(issue, :labels)))
   end
 
   defp open_matching_role?(issue, config, expected_role) do

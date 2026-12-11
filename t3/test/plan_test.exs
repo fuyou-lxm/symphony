@@ -36,7 +36,7 @@ defmodule SymphonyT3.PlanTest do
       issue_state: Keyword.get(opts, :issue_state, "OPEN"),
       state_reason: nil,
       assignees: Keyword.get(opts, :assignees, []),
-      labels: [],
+      labels: Keyword.get(opts, :labels, []),
       project_item_id: "PVTI_#{number}",
       created_at: "2026-12-09T00:00:00Z",
       updated_at: Keyword.get(opts, :updated_at, "2026-12-09T01:00:00Z")
@@ -1458,5 +1458,43 @@ defmodule SymphonyT3.PlanTest do
              "title" => "K-4 · Add V3+",
              "clientRequestId" => "rename:Acme/PowerAgent#4:2026-12-09T10:00:00Z"
            }
+  end
+
+  test "compute skips Todo dispatch for issues matching exclude_labels while preserving managed resume and release" do
+    config =
+      build_config(3, %{
+        "exclude_labels" => ["triage:follow-up", "triage:needs-decision"]
+      })
+
+    issues = [
+      issue(1, "Todo", labels: ["enhancement", "TRIAGE:FOLLOW-UP"]),
+      issue(2, "Todo", labels: ["bug", "triage:needs-decision"]),
+      issue(3, "Todo", labels: ["bug", "scope:agent"]),
+      issue(4, "Rework", labels: ["triage:follow-up"], status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(5, "Done", labels: ["triage:follow-up"])
+    ]
+
+    threads = [
+      %{
+        managed: true,
+        thread_id: "t-4",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#4",
+        updated_at: ~U[2026-12-09 09:50:00Z]
+      },
+      %{managed: true, thread_id: "t-5", status: "idle", issue_ref: "Acme/PowerAgent#5"}
+    ]
+
+    result = Plan.compute(issues, threads, config)
+
+    assert Enum.map(result.actions, &{&1.action, &1.issue_ref}) == [
+             {"release", "Acme/PowerAgent#5"},
+             {"resume", "Acme/PowerAgent#4"},
+             {"dispatch", "Acme/PowerAgent#3"}
+           ]
+
+    assert result.summary.dispatched == 1
+    assert result.summary.resumed == 1
+    assert result.summary.released == 1
   end
 end

@@ -13,6 +13,8 @@ t3:
   # REQUIRED when multiple teammates run Symphony against the same GitHub Project V2 board
   # (each teammate MUST configure disjoint logins to prevent duplicate dispatches).
   # assignees: [your-github-login]
+  # Optional: never dispatch Todo issues that carry any of these labels (case-insensitive)
+  # exclude_labels: [triage:follow-up, triage:needs-info, triage:needs-decision]
   base_ref: origin/main
   # Optional: pin the model used for newly launched Lead threads (omit to inherit Orchestrator model)
   # model_selection:

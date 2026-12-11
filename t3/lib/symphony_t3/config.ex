@@ -13,6 +13,7 @@ defmodule SymphonyT3.Config do
     "t3_project_id",
     "thread_title_prefix",
     "assignees",
+    "exclude_labels",
     "status_field",
     "status_field_id",
     "endpoint",
@@ -54,6 +55,7 @@ defmodule SymphonyT3.Config do
     :t3_project_id,
     :thread_title_prefix,
     :assignees,
+    :exclude_labels,
     :status_field,
     :status_field_id,
     :endpoint,
@@ -73,6 +75,7 @@ defmodule SymphonyT3.Config do
           t3_project_id: String.t() | nil,
           thread_title_prefix: String.t() | nil,
           assignees: [String.t()] | nil,
+          exclude_labels: [String.t()] | nil,
           status_field: String.t(),
           status_field_id: String.t() | nil,
           endpoint: String.t(),
@@ -92,6 +95,7 @@ defmodule SymphonyT3.Config do
          {:ok, t3_project_id} <- parse_optional_string(Map.get(t3, "t3_project_id"), "t3.t3_project_id"),
          {:ok, thread_title_prefix} <- parse_thread_title_prefix(Map.get(t3, "thread_title_prefix")),
          {:ok, assignees} <- parse_assignees(Map.get(t3, "assignees")),
+         {:ok, exclude_labels} <- parse_exclude_labels(Map.get(t3, "exclude_labels")),
          {:ok, status_field} <-
            parse_defaulted_string(Map.get(t3, "status_field"), @default_status_field, "t3.status_field"),
          {:ok, status_field_id} <- parse_optional_string(Map.get(t3, "status_field_id"), "t3.status_field_id"),
@@ -110,6 +114,7 @@ defmodule SymphonyT3.Config do
          t3_project_id: t3_project_id,
          thread_title_prefix: thread_title_prefix,
          assignees: assignees,
+         exclude_labels: exclude_labels,
          status_field: status_field,
          status_field_id: status_field_id,
          endpoint: endpoint,
@@ -159,6 +164,15 @@ defmodule SymphonyT3.Config do
       when is_list(allowed) and is_list(issue_assignees) do
     allowed_set = MapSet.new(allowed, &normalize_key/1)
     Enum.any?(issue_assignees, &MapSet.member?(allowed_set, normalize_key(&1)))
+  end
+
+  @spec excluded_by_labels?(t(), [String.t()]) :: boolean()
+  def excluded_by_labels?(%__MODULE__{exclude_labels: nil}, issue_labels) when is_list(issue_labels), do: false
+
+  def excluded_by_labels?(%__MODULE__{exclude_labels: excluded}, issue_labels)
+      when is_list(excluded) and is_list(issue_labels) do
+    excluded_set = MapSet.new(excluded, &normalize_key/1)
+    Enum.any?(issue_labels, &(is_binary(&1) and MapSet.member?(excluded_set, normalize_key(&1))))
   end
 
   defp parse_repository(raw) when is_binary(raw) do
@@ -246,6 +260,21 @@ defmodule SymphonyT3.Config do
   end
 
   defp valid_assignee_login?(_), do: false
+
+  defp parse_exclude_labels(nil), do: {:ok, nil}
+
+  defp parse_exclude_labels(raw) when is_list(raw) and raw != [] do
+    if Enum.all?(raw, &(is_binary(&1) and String.trim(&1) != "")) do
+      {:ok, raw |> Enum.map(&String.trim/1) |> Enum.uniq_by(&normalize_key/1)}
+    else
+      {:error, :invalid_config, "t3.exclude_labels must contain non-empty label strings", %{field: "t3.exclude_labels"}}
+    end
+  end
+
+  defp parse_exclude_labels(_) do
+    {:error, :invalid_config, "t3.exclude_labels must be a non-empty list of label strings",
+     %{field: "t3.exclude_labels"}}
+  end
 
   defp reject_unknown_keys(map, allowed, scope) do
     unknown =

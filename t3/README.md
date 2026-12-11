@@ -70,6 +70,7 @@ t3:
   # t3_project_id: <target-code-project-id>
   # thread_title_prefix: K
   # assignees: [alice, bob]
+  # exclude_labels: [triage:follow-up, triage:needs-info, triage:needs-decision]
   status_field: Status
   # status_field_id: PVTSSF_lADOExample
   # endpoint: https://api.github.com/graphql
@@ -97,6 +98,7 @@ Prompt body for {{ issue.identifier }} ({{ issue.url }})
 - `t3_project_id`：非空字符串，指定目标代码仓在 T3 Code 中的 `projectId`。配置后，`plan` 会自动把 `"projectId"` 注入 `t3_thread_launch` 和 `link_issue` 的 `tool_calls` 参数（编排线程也会用它调用 `t3_thread_list`）。
 - `thread_title_prefix`：可选 `1..16` 位字符串，不能包含空白字符、`#`、`/`、`[` 或 `]`（如 `K`）。用于生成短标题 `<prefix>-<number> · <摘要>`（例如 `K-81 · 内网环境打开智能问答台账页面加载失败`）；省略时格式为 `#<number> · <摘要>`。格式化时会剥离前导 `[...]` / `【...】` 标签、折叠空白，并将超过 24 字形的摘要截断为 23 字形加 `…`（无有效摘要时回退为 `Issue N`）。
 - `assignees`：非空 GitHub 登录名列表，元素不能含空白（大小写不敏感去重）。配置后，`plan` 仅对命中该列表的 Issue 执行 `dispatch`、`resume` 与开放态角色报告（`missing_thread_for_resume`、`resume_unclaimed`、`dispatch_thread_idle`），同时仍为已关联的托管线程正常输出 `release`、`thread_error` 和 `orphan_thread_error`。
+- `exclude_labels`：可选非空标签字符串列表（大小写不敏感去重）。配置后，带有其中任意标签的 `Todo` Issue 不会被 `plan` 派发新 Lead（适合屏蔽 `triage:follow-up` 补单或待决策单）；已由托管线程接管的 `Rework` 唤醒和 `Done` 归档不受影响。
 - `base_ref`：不含空白的 git ref（如 `origin/master`），会写入 `dispatch` 动作的 `workspaceStrategy.baseRef`。
 - `model_selection`：派发新 Lead 时使用的模型配置（`model` 必填；可选 `provider`、`instance_id` / `instanceId` 与 `options`），输出时统一规范化为驼峰 `modelSelection`。
 

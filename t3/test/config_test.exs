@@ -197,6 +197,28 @@ defmodule SymphonyT3.ConfigTest do
     assert Config.matches_assignees?(filtered_cfg, ["FUYOU-LXM"])
     assert Config.matches_assignees?(filtered_cfg, ["  FUYOU-LXM  "])
     assert Config.matches_assignees?(filtered_cfg, ["someone-else", "roadray1999"])
+
+    assert {:ok, nil_labels_cfg} = Config.from_workflow(valid_front_matter(%{"exclude_labels" => nil}))
+    assert nil_labels_cfg.exclude_labels == nil
+    refute Config.excluded_by_labels?(nil_labels_cfg, ["triage:follow-up"])
+
+    for bad_labels <- [[], "triage:follow-up", 123, %{}, [""], ["   "], ["ok", 42], [nil]] do
+      assert {:error, :invalid_config, _, %{field: "t3.exclude_labels"}} =
+               Config.from_workflow(valid_front_matter(%{"exclude_labels" => bad_labels}))
+    end
+
+    assert {:ok, labels_cfg} =
+             Config.from_workflow(
+               valid_front_matter(%{
+                 "exclude_labels" => [" triage:follow-up ", "TRIAGE:FOLLOW-UP", "needs decision"]
+               })
+             )
+
+    assert labels_cfg.exclude_labels == ["triage:follow-up", "needs decision"]
+    refute Config.excluded_by_labels?(labels_cfg, [])
+    refute Config.excluded_by_labels?(labels_cfg, ["bug", "scope:agent"])
+    assert Config.excluded_by_labels?(labels_cfg, ["TRIAGE:FOLLOW-UP"])
+    assert Config.excluded_by_labels?(labels_cfg, ["bug", "  Needs Decision  "])
   end
 
   test "validates base_ref and model_selection edge cases" do

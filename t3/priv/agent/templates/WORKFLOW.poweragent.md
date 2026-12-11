@@ -6,6 +6,10 @@ t3:
   # t3_project_id: <target-code-project-id>
   # thread_title_prefix: K
   # assignees: [fuyou-lxm, roadray1999]
+  exclude_labels:
+    - triage:follow-up
+    - triage:needs-info
+    - triage:needs-decision
   base_ref: origin/master # target code repository default branch (e.g., KOMP uses origin/master)
   # model_selection:
   #   provider: codex

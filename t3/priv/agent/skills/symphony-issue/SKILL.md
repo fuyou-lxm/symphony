@@ -14,7 +14,7 @@ Read the `technical-writing` and `unslop` skills before drafting the issue body.
 Choose one mode from the user request and thread state before drafting:
 
 - **提单 (New work for later dispatch).** Use this mode when the user asks for `提单`, or when the thread only investigated a problem without code changes. Draft the body with **Template A**. Set `--status Todo` when the work is ready, or `--status Backlog` when information or a decision is missing. Link the issue with `link_issue`. Do not rename the thread or add it to the `Symphony` group.
-- **补单 (Lightweight backfill, default after implementation).** Use this mode when the user asks for `补单`, or runs `$symphony-issue` after already writing code or opening a pull request in this thread. Draft the body with **Template B**. Set `--status "In Review"` for review, `--status "Test"` after merge, or `--status "Done"` if already verified. Include label `triage:follow-up`, link the issue with `link_issue`, and return the completion handoff below. Do not rename the thread or add it to the `Symphony` group unless the user explicitly asks for `托管`.
+- **补单 (Lightweight backfill, default after implementation).** Use this mode when the user asks for `补单`, or runs `$symphony-issue` after already writing code or opening a pull request in this thread. Draft the body with **Template B**. Set `--status "In Review"` for review, `--status "Test"` after merge, or `--status "Done"` if already verified. **Never set `--status Todo` in `补单` mode**, and always create via `symphony-t3 issue create` (not raw `create_issue` or `gh issue create`) so the board status is set atomically. Include label `triage:follow-up`, link the issue with `link_issue`, and return the completion handoff below. Do not rename the thread or add it to the `Symphony` group unless the user explicitly asks for `托管`.
 - **补单 + 托管 (Optional Symphony management).** Run the extra management steps at the end only when the user explicitly says `托管` (for example `$symphony-issue 托管` or `$symphony-issue 补单 托管`). That tells Symphony to resume this thread on `Rework` and archive it on `Done` or issue close.
 
 ## Locate the CLI and workflow
@@ -100,7 +100,7 @@ EOF
 ```
 
 - Parse the single-line JSON response. It returns `data.ref`, `data.url`, `data.status`, and `data.short_title` (such as `K-226 · ...`).
-- If `issue create` fails after creating the GitHub Issue, `error.details.created_issue` contains `ref` and `url`. Do not run `issue create` again. Recover with `issue enroll`:
+- If `issue create` fails after creating the GitHub Issue, `error.details.created_issue` contains `ref` and `url`. Do not run `issue create` again. Recover immediately with `issue enroll` (especially in `补单` mode, so the card does not remain in a default `Todo` column):
   ```bash
   symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue enroll "<ref>" --status "<status>"
   ```

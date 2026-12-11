@@ -57,6 +57,7 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(issue_body, "托管")
     assert String.contains?(issue_body, "Locate the CLI and workflow")
     assert String.contains?(issue_body, "git remote get-url origin")
+    assert String.contains?(issue_body, "Never set `--status Todo` in `补单` mode")
 
     example_path = Path.expand("../priv/agent/templates/WORKFLOW.example.md", __DIR__)
     assert {:ok, %{config: example_fm}} = Core.load_workflow(example_path)
@@ -111,6 +112,7 @@ defmodule SymphonyT3.AssetsTest do
     assert config.t3_project_id == nil
     assert config.thread_title_prefix == nil
     assert config.assignees == nil
+    assert config.exclude_labels == ["triage:follow-up", "triage:needs-info", "triage:needs-decision"]
     assert config.base_ref == "origin/master"
     assert config.model_selection == nil
     assert config.max_concurrent_agents == 3

@@ -280,6 +280,7 @@ t3:
   t3_project_id: proj-komp-smoke
   thread_title_prefix: K
   assignees: [FUYOU-LXM]
+  exclude_labels: [triage:follow-up]
   endpoint: ${endpoint}
   base_ref: origin/master
   max_concurrent_agents: 3
@@ -359,6 +360,7 @@ Broken {{ missing_var }}
   assert.equal(doctor.body.data.t3_project_id, null);
   assert.equal(doctor.body.data.thread_title_prefix, null);
   assert.equal(doctor.body.data.assignees, null);
+  assert.equal(doctor.body.data.exclude_labels, null);
   assert.equal(doctor.body.data.status_field_id, FIELD_ID);
 
   const filteredDoctor = await runCli([`--workflow=${filteredWorkflowPath}`, 'doctor']);
@@ -366,6 +368,7 @@ Broken {{ missing_var }}
   assert.equal(filteredDoctor.body.data.t3_project_id, 'proj-komp-smoke');
   assert.equal(filteredDoctor.body.data.thread_title_prefix, 'K');
   assert.deepEqual(filteredDoctor.body.data.assignees, ['FUYOU-LXM']);
+  assert.deepEqual(filteredDoctor.body.data.exclude_labels, ['triage:follow-up']);
 
   const openList = await runCli(['--workflow', workflowPath, 'issues', 'list']);
   assert.equal(openList.code, 0);
