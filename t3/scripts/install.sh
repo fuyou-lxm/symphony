@@ -60,6 +60,9 @@ elif [[ "${SKIP_BUILD}" -eq 0 ]]; then
   exit 1
 fi
 
+export MISE_TRUSTED_CONFIG_PATHS="${T3_DIR}${MISE_TRUSTED_CONFIG_PATHS:+:${MISE_TRUSTED_CONFIG_PATHS}}"
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH}"
+
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   echo "Building symphony-t3 escript in ${T3_DIR}..."
   if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
@@ -75,12 +78,27 @@ if command -v mise >/dev/null 2>&1; then
   cat > "${WRAPPER_PATH}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+export MISE_TRUSTED_CONFIG_PATHS="${T3_DIR}\${MISE_TRUSTED_CONFIG_PATHS:+:\$MISE_TRUSTED_CONFIG_PATHS}"
+export PATH="/opt/homebrew/bin:/usr/local/bin:\${HOME}/.local/bin:\${PATH}"
+if [[ -z "\${GITHUB_TOKEN:-}" && -z "\${GH_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
+  GH_TOKEN_VALUE="\$(gh auth token 2>/dev/null || true)"
+  if [[ -n "\${GH_TOKEN_VALUE}" ]]; then
+    export GITHUB_TOKEN="\${GH_TOKEN_VALUE}"
+  fi
+fi
 exec mise exec -C "${T3_DIR}" -- "${T3_DIR}/symphony-t3" "\$@"
 EOF
 else
   cat > "${WRAPPER_PATH}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:\${HOME}/.local/bin:\${PATH}"
+if [[ -z "\${GITHUB_TOKEN:-}" && -z "\${GH_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
+  GH_TOKEN_VALUE="\$(gh auth token 2>/dev/null || true)"
+  if [[ -n "\${GH_TOKEN_VALUE}" ]]; then
+    export GITHUB_TOKEN="\${GH_TOKEN_VALUE}"
+  fi
+fi
 exec "${T3_DIR}/symphony-t3" "\$@"
 EOF
 fi
