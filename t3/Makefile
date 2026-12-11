@@ -1,4 +1,4 @@
-.PHONY: all deps fmt-check specs lint compile coverage dialyzer smoke
+.PHONY: all deps fmt-check specs lint compile coverage dialyzer smoke install
 MIX ?= mix
 
 deps:
@@ -25,6 +25,9 @@ dialyzer:
 smoke:
 	$(MIX) escript.build
 	node test/cli_smoke.mjs
+
+install:
+	./scripts/install.sh
 
 all:
 	$(MAKE) deps

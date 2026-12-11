@@ -55,6 +55,44 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(issue_body, "提单")
     assert String.contains?(issue_body, "补单")
     assert String.contains?(issue_body, "托管")
+    assert String.contains?(issue_body, "Locate the CLI and workflow")
+    assert String.contains?(issue_body, "git remote get-url origin")
+
+    example_path = Path.expand("../priv/agent/templates/WORKFLOW.example.md", __DIR__)
+    assert {:ok, %{config: example_fm}} = Core.load_workflow(example_path)
+    assert {:ok, example_cfg} = Config.from_workflow(example_fm)
+    assert example_cfg.repository == "your-org/your-repo"
+    assert example_cfg.base_ref == "origin/main"
+    assert example_cfg.max_concurrent_agents == 2
+    assert example_cfg.states.dispatch == ["Todo"]
+    assert example_cfg.states.in_progress == ["In Progress"]
+    assert example_cfg.states.resume == ["Rework"]
+    assert example_cfg.states.hold == ["In Review"]
+    assert example_cfg.states.terminal == ["Done"]
+
+    assert {:ok, example_rendered} =
+             Core.render_prompt(
+               %{
+                 id: "I_1",
+                 number: 1,
+                 ref: "your-org/your-repo#1",
+                 identifier: "your-org/your-repo#1",
+                 title: "Example task",
+                 description: "Example body",
+                 state: "Todo",
+                 url: "https://github.com/your-org/your-repo/issues/1",
+                 labels: [],
+                 project_item_id: "PVTI_1",
+                 issue_state: "OPEN",
+                 state_reason: nil,
+                 created_at: "2026-12-09T00:00:00Z",
+                 updated_at: "2026-12-09T01:00:00Z"
+               },
+               attempt: 1
+             )
+
+    assert String.contains?(example_rendered, "https://github.com/your-org/your-repo/issues/1")
+    assert String.contains?(example_rendered, "symphony-t3 --workflow")
 
     assert String.contains?(
              skill_body,
@@ -113,5 +151,55 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(rendered, "gh project item-edit")
     assert String.contains?(rendered, "machine-profile.md")
     assert String.contains?(rendered, "symphony-t3")
+  end
+
+  test "install.sh installs wrapper, symlinks skills into detected homes, and preserves existing sample workflow" do
+    tmp = Path.join(System.tmp_dir!(), "t3-install-test-#{System.unique_integer([:positive])}")
+    fake_home = Path.join(tmp, "home")
+    bin_dir = Path.join(fake_home, ".local/bin")
+    config_dir = Path.join(fake_home, ".config/symphony-t3")
+    File.mkdir_p!(Path.join(fake_home, ".claude"))
+    File.mkdir_p!(Path.join(fake_home, ".codex"))
+    File.mkdir_p!(Path.join(fake_home, ".gemini"))
+    File.mkdir_p!(Path.join(fake_home, ".t3/userdata/providers/antigravity/inst1/config"))
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    installer = Path.expand("../scripts/install.sh", __DIR__)
+    t3_dir = Path.expand("..", __DIR__)
+
+    {out1, 0} =
+      System.cmd(installer, ["--skip-build", "--bin-dir", bin_dir, "--config-dir", config_dir],
+        env: [{"HOME", fake_home}]
+      )
+
+    assert String.contains?(out1, "Installation complete.")
+    wrapper = Path.join(bin_dir, "symphony-t3")
+    assert File.regular?(wrapper)
+    assert String.contains?(File.read!(wrapper), "#{t3_dir}/symphony-t3")
+
+    for dir <- [
+          Path.join(fake_home, ".agents/skills"),
+          Path.join(fake_home, ".claude/skills"),
+          Path.join(fake_home, ".codex/skills"),
+          Path.join(fake_home, ".gemini/config/skills"),
+          Path.join(fake_home, ".t3/userdata/providers/antigravity/inst1/config/skills")
+        ],
+        skill <- ["symphony-orchestrator", "symphony-issue"] do
+      link_path = Path.join(dir, skill)
+      assert {:ok, target} = File.read_link(link_path)
+      assert target == Path.join([t3_dir, "priv/agent/skills", skill])
+    end
+
+    sample_path = Path.join(config_dir, "WORKFLOW.example.md")
+    assert File.regular?(sample_path)
+    File.write!(sample_path, "custom-content")
+
+    {out2, 0} =
+      System.cmd(installer, ["--skip-build", "--bin-dir", bin_dir, "--config-dir", config_dir],
+        env: [{"HOME", fake_home}]
+      )
+
+    assert String.contains?(out2, "Kept existing sample workflow")
+    assert File.read!(sample_path) == "custom-content"
   end
 end

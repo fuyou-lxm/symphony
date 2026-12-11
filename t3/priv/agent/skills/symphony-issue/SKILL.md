@@ -17,6 +17,13 @@ Choose one mode from the user request and thread state before drafting:
 - **补单 (Lightweight backfill, default after implementation).** Use this mode when the user asks for `补单`, or runs `$symphony-issue` after already writing code or opening a pull request in this thread. Draft the body with **Template B**. Set `--status "In Review"` for review, `--status "Test"` after merge, or `--status "Done"` if already verified. Include label `triage:follow-up`, link the issue with `link_issue`, and return the completion handoff below. Do not rename the thread or add it to the `Symphony` group unless the user explicitly asks for `托管`.
 - **补单 + 托管 (Optional Symphony management).** Run the extra management steps at the end only when the user explicitly says `托管` (for example `$symphony-issue 托管` or `$symphony-issue 补单 托管`). That tells Symphony to resume this thread on `Rework` and archive it on `Done` or issue close.
 
+## Locate the CLI and workflow
+
+Resolve the CLI binary and workflow file automatically before running commands:
+
+1. **CLI binary.** Check `command -v symphony-t3` first. If absent, check `~/.local/bin/symphony-t3`, then `~/.config/symphony-t3/bin/symphony-t3`.
+2. **Workflow file.** If the user passed a workflow path, use it. Otherwise check `WORKFLOW.md` in the current repository root first, then scan `~/.config/symphony-t3/*/WORKFLOW.md` and `~/.config/symphony-t3/WORKFLOW.md` and select the file whose `t3.repository` matches `git remote get-url origin` (case-insensitive). If zero or multiple workflows match, ask the user for the exact workflow path instead of guessing.
+
 ## Check for duplicates before filing
 
 Run `symphony-t3 --workflow /abs/path/to/WORKFLOW.md issues list --all` (or `list_issues`) before creating an issue. Keep one problem per issue. If a related issue exists, cite it and explain how the new issue differs.
@@ -80,8 +87,8 @@ State why this change was needed in 1 to 3 factual sentences with concrete sympt
 Run `symphony-t3 issue create` with the body piped over stdin (`--body-file -`) or read from a file:
 
 ```bash
-/abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue create \
-  --title "[改进][PowerAgent] 具体改动结果" \
+symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue create \
+  --title "[改进][<模块>] 具体改动结果" \
   --body-file - \
   --status "In Review" \
   --assignee <github-login> \
@@ -95,7 +102,7 @@ EOF
 - Parse the single-line JSON response. It returns `data.ref`, `data.url`, `data.status`, and `data.short_title` (such as `K-226 · ...`).
 - If `issue create` fails after creating the GitHub Issue, `error.details.created_issue` contains `ref` and `url`. Do not run `issue create` again. Recover with `issue enroll`:
   ```bash
-  /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue enroll "<ref>" --status "<status>"
+  symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue enroll "<ref>" --status "<status>"
   ```
 - In `补单` mode, if a pull request exists, verify that it references the new issue number.
 - Call `link_issue(url: data.url)`. If you work outside the target project, pass `projectId` to `link_issue`.

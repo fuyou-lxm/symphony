@@ -21,6 +21,34 @@ MISE_TRUSTED_CONFIG_PATHS="$PWD" mise exec -- mix escript.build
 
 This writes `./symphony-t3`. Keep `symphony-t3` and `WORKFLOW.md` on Machine A and pass their absolute paths (or install `symphony-t3` on `PATH`) so Runs executing inside isolated target-repo worktrees can invoke `issue status` without modifying the target repository.
 
+## Team Quick Start (5 Minutes)
+
+### 1. Install the CLI and skills
+
+Requires `mise` (recommended) or Elixir (`mix` and `escript`).
+
+```bash
+git clone https://github.com/fuyou-lxm/symphony.git
+cd symphony/t3
+./scripts/install.sh
+```
+
+`install.sh` builds `symphony-t3`, installs a wrapper to `~/.local/bin/symphony-t3`, symlinks `symphony-orchestrator` and `symphony-issue` into your detected agent skill directories (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, and T3 Code Antigravity if present), and copies a starter `~/.config/symphony-t3/WORKFLOW.example.md`.
+
+### 2. Configure your workflow and token
+
+1. Export a GitHub token with `repo` and `project` scopes (`GITHUB_TOKEN`, or a custom `t3.token_env`).
+2. Copy `~/.config/symphony-t3/WORKFLOW.example.md` to `~/.config/symphony-t3/<project>/WORKFLOW.md` (or copy `priv/agent/templates/WORKFLOW.poweragent.md` if joining PowerAgent) and fill `repository`, `project_id`, `base_ref`, and `assignees`.
+3. Verify connectivity and board options:
+   ```bash
+   symphony-t3 --workflow ~/.config/symphony-t3/<project>/WORKFLOW.md doctor
+   ```
+
+### 3. Share a GitHub Project V2 board safely across teammates
+
+- **Filing and backfilling only (`$symphony-issue`)**: After `doctor` passes, open any T3 thread in your repo and run `$symphony-issue 提单` (new work), `$symphony-issue` or `$symphony-issue 补单` (lightweight backfill after finishing code), or `$symphony-issue 托管` (hand the thread into Symphony management). No scheduled orchestrator thread is required.
+- **Running your own `Symphony` scheduler on a shared board**: Each teammate **must** configure mutually exclusive `t3.assignees` lists in their own `WORKFLOW.md` (for example, teammate A sets `assignees: [alice]` and teammate B sets `assignees: [bob]`). Disjoint assignee lists guarantee two machines never dispatch or resume the same issue.
+
 ## `WORKFLOW.md` Schema
 
 `symphony-t3` reads the strict `t3` map from YAML front matter (unknown keys under `t3`, `t3.states`, or `t3.model_selection` are rejected) and renders the Markdown body as a strict Liquid template (`{{ issue.identifier }}`, `{{ issue.title }}`, `{{ issue.description }}`, `{{ issue.url }}`, `{{ issue.state }}`, `{{ issue.labels }}`, `{{ attempt }}`).
@@ -32,7 +60,7 @@ t3:
   project_id: PVT_kwDOExample
   # t3_project_id: <target-code-project-id>
   # thread_title_prefix: K
-  # assignees: [fuyou-lxm, roadray1999]
+  # assignees: [alice, bob]
   status_field: Status
   # status_field_id: PVTSSF_lADOExample
   # endpoint: https://api.github.com/graphql
@@ -121,7 +149,9 @@ Native tracker and host tokens cannot contain whitespace. Foreign trackers requi
 
 - Orchestrator skill: `priv/agent/skills/symphony-orchestrator/SKILL.md`
 - Issue filing (`提单`), backfill (`补单`), and optional management (`托管`) skill: `priv/agent/skills/symphony-issue/SKILL.md`
+- Generic workflow template: `priv/agent/templates/WORKFLOW.example.md`
 - PowerAgent workflow template: `priv/agent/templates/WORKFLOW.poweragent.md`
+- Installer script: `scripts/install.sh` (or `make install`)
 
 ## Testing & Quality Gates
 
