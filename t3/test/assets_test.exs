@@ -32,6 +32,24 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(skill_body, ~s(`createdBy == "user"` / `creationSource == "web"`))
     assert String.contains?(skill_body, "do NOT filter out `settled: true`")
     assert String.contains?(skill_body, "do not skip candidates with empty `issues`")
+    assert String.contains?(skill_body, ~s(`group.name == "Symphony"`))
+    assert String.contains?(skill_body, "zero or multiple configured-repository issues")
+
+    issue_skill_path = Path.expand("../priv/agent/skills/symphony-issue/SKILL.md", __DIR__)
+    assert {:ok, %{config: issue_meta, prompt_template: issue_body}} = Core.load_workflow(issue_skill_path)
+    assert issue_meta["name"] == "symphony-issue"
+    assert is_binary(issue_meta["description"]) and issue_meta["description"] != ""
+    assert String.contains?(issue_body, "technical-writing")
+    assert String.contains?(issue_body, "unslop")
+    assert String.contains?(issue_body, "Template A")
+    assert String.contains?(issue_body, "Template B")
+    assert String.contains?(issue_body, "triage:follow-up")
+    assert String.contains?(issue_body, "t3.assignees")
+    assert String.contains?(issue_body, "issue create")
+    assert String.contains?(issue_body, "issue enroll")
+    assert String.contains?(issue_body, "t3_thread_group")
+    assert String.contains?(issue_body, ~s(action: "ungroup"))
+    assert String.contains?(issue_body, ~s(name: "Symphony"))
 
     assert String.contains?(
              skill_body,

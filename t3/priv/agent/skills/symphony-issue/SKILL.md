@@ -1,0 +1,114 @@
+---
+name: symphony-issue
+description: File standardized GitHub Issues into a Symphony Project V2 board using technical-writing and unslop rules, and optionally adopt the current ad-hoc T3 thread into the Symphony lifecycle. Use when filing a new issue or handing an already-implemented thread into Symphony.
+---
+
+# File and adopt a Symphony issue
+
+Use this guide to create a GitHub Issue on the Symphony Project V2 board, or to hand an already-implemented ad-hoc T3 thread into Symphony management.
+
+Read the `technical-writing` and `unslop` skills before drafting the issue body.
+
+## Pick the mode first
+
+Choose one mode before writing the body:
+
+- **Mode 1: New work for later dispatch.** Use this mode when you investigated a problem or scoped a task and want Symphony to launch a fresh Lead worktree. Draft the body with **Template A**. Set `--status Todo` when the work is ready, or `--status Backlog` when information or a decision is missing. Link the issue with `link_issue`. Do not add this thread to the `Symphony` group.
+- **Mode 2: Hand-in after ad-hoc implementation.** Use this mode when you already wrote the code or opened a pull request in this thread. Draft the body with **Template B**. Set `--status "In Review"` for review, or `--status "Test"` after merge. Include label `triage:follow-up`, and run the in-place adoption steps below so Symphony resumes this thread on `Rework` and archives it on `Done`.
+
+## Check for duplicates before filing
+
+Run `symphony-t3 --workflow /abs/path/to/WORKFLOW.md issues list --all` (or `list_issues`) before creating an issue. Keep one problem per issue. If a related issue exists, cite it and explain how the new issue differs.
+
+## Apply title, label, assignee, and writing rules
+
+- **Title.** Write `[类型][模块] 具体现象或改动结果`. Use one of `缺陷`, `改进`, `任务`, `验收`, or `提案` for the type, and use the real subsystem name for the module.
+- **Labels.** Apply all three axes when the repository defines them:
+  - Type: `bug`, `enhancement`, or `documentation`.
+  - Scope: at least one `scope:*` label (such as `scope:agent`, `scope:kb`, `scope:komp`, or `scope:base`).
+  - Triage: one of `triage:ready`, `triage:follow-up`, `triage:needs-info`, or `triage:needs-decision`.
+- **Assignees.** If `WORKFLOW.md` configures `t3.assignees`, pass `--assignee` matching one of those GitHub logins so Symphony can dispatch (`Todo`) or resume (`Rework`) the issue.
+- **Technical writing and unslop gates.**
+  - Put one thought in each sentence and prefer active voice.
+  - Name real file paths, symbols, flags, HTTP status codes, and measured numbers.
+  - Remove filler phrases, vague goals, decorative emojis, and em dashes.
+  - Paste only minimal relevant log lines. Redact all tokens, cookies, passwords, secrets, and local `/Users/...` home paths.
+
+## Draft the body with one template
+
+### Template A (New work: `Todo` or `Backlog`)
+
+```markdown
+## 现象与影响
+Describe the broken behavior or goal in plain user terms, the environment, and measured impact. Cite related non-duplicate issues if any.
+
+## 根因与证据
+List verified source paths, symbols, and minimal redacted logs. Mark unverified hypotheses as 待确认.
+
+## 范围与约束
+- 范围：list exact files, endpoints, or behaviors to change.
+- 不改什么：list adjacent code or behaviors that must stay untouched.
+
+## 验收标准
+1. Observable, decidable result 1.
+2. Observable, decidable result 2.
+3. Verification command: `<exact command>`
+```
+
+### Template B (Hand-in after ad-hoc work: `In Review` or `Test`, with `triage:follow-up`)
+
+```markdown
+## 问题与背景
+State why this change was needed in 1 to 3 factual sentences with concrete symptoms or numbers.
+
+## 已完成改动
+- Summarize each implemented change with exact paths or symbols.
+- Pull request / Branch / Commit: `<pull request URL>`, `<branch>`, `<short SHA>`
+
+## 验证证据
+- List each test, build, or live check run and its result.
+- State any unverified scenarios explicitly.
+
+## 后续关卡与边界
+- State the next gate (human review, merge, or post-merge test).
+- List out-of-scope follow-ups if any.
+```
+
+## Create and enroll the issue
+
+Run `symphony-t3 issue create` with the body piped over stdin (`--body-file -`) or read from a file:
+
+```bash
+/abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue create \
+  --title "[改进][PowerAgent] 具体改动结果" \
+  --body-file - \
+  --status "In Review" \
+  --assignee <github-login> \
+  --label enhancement \
+  --label scope:agent \
+  --label triage:follow-up <<'EOF'
+<drafted body>
+EOF
+```
+
+- Parse the single-line JSON response. It returns `data.ref`, `data.url`, `data.status`, and `data.short_title` (such as `K-226 · ...`).
+- If `issue create` fails after creating the GitHub Issue, `error.details.created_issue` contains `ref` and `url`. Do not run `issue create` again. Recover with `issue enroll`:
+  ```bash
+  /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue enroll "<ref>" --status "<status>"
+  ```
+- Call `link_issue(url: data.url)`. If you work outside the target project, pass `projectId` to `link_issue`.
+
+## Adopt the current thread in place (Mode 2 only)
+
+Run these steps only when this ad-hoc thread is the delivery Run for the new issue:
+
+1. If a pull request exists, verify that it references the new issue number.
+2. Confirm that `link_issue(url: data.url)` succeeded for this thread.
+3. Rename this thread to the formatted short title:
+   `t3_thread_update(action: "rename", title: data.short_title)`
+4. Find any existing `Symphony` thread group by paginating `t3_thread_list(includeSubagents: false, allProjects: true, limit: 100)` across every `cursor`. Reuse its `group.id` if found; otherwise generate a new UUID.
+5. If this thread already belongs to another group, remove it first with `t3_thread_group(action: "ungroup")`.
+6. Add this thread to the `Symphony` group:
+   `t3_thread_group(action: "group", group: {id: "<group-id>", name: "Symphony"})`
+
+After you adopt this thread, Symphony recognizes it on the next tick, resumes it on `Rework`, and archives it on `Done` or issue close.

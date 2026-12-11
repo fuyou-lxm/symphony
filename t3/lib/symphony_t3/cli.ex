@@ -131,6 +131,18 @@ defmodule SymphonyT3.CLI do
     end
   end
 
+  defp parse_command(["issue", "create" | flag_args]) do
+    with {:ok, attrs} <- parse_create_flags(flag_args) do
+      {:ok, {:issue_create, attrs}}
+    end
+  end
+
+  defp parse_command(["issue", "enroll", ref | flag_args]) do
+    with {:ok, status} <- parse_enroll_flags(flag_args) do
+      {:ok, {:issue_enroll, ref, status}}
+    end
+  end
+
   defp parse_command(["issue", "status", ref | flag_args]) do
     with {:ok, {from, to}} <- parse_status_flags(flag_args) do
       {:ok, {:issue_status, ref, from, to}}
@@ -152,6 +164,8 @@ defmodule SymphonyT3.CLI do
          "issues get <ref>",
          "plan --threads <path|->",
          "prompt <ref> [--attempt N]",
+         "issue create --title <title> (--body <text> | --body-file <path|->) --status <state> [--label <name>] [--assignee <login>]",
+         "issue enroll <ref> --status <state>",
          "issue status <ref> --from <state> --to <state>"
        ]
      }}
@@ -198,6 +212,19 @@ defmodule SymphonyT3.CLI do
     with {:ok, issue} <- GitHubProject.get_issue(config, ref),
          {:ok, prompt} <- render_issue_prompt(issue, prompt_opts) do
       {:ok, %{ref: issue.ref, attempt: Keyword.get(prompt_opts, :attempt), prompt: prompt}}
+    end
+  end
+
+  defp execute_command({:issue_create, attrs}, config, _workflow_path) do
+    with {:ok, body} <- resolve_create_body(attrs.body_source),
+         {:ok, created} <- GitHubProject.create_issue(config, Map.put(attrs, :body, body)) do
+      {:ok, Map.put(created, :short_title, Plan.format_short_title(created, config))}
+    end
+  end
+
+  defp execute_command({:issue_enroll, ref, status}, config, _workflow_path) do
+    with {:ok, enrolled} <- GitHubProject.enroll_issue(config, ref, status) do
+      {:ok, Map.put(enrolled, :short_title, Plan.format_short_title(enrolled, config))}
     end
   end
 
@@ -274,28 +301,29 @@ defmodule SymphonyT3.CLI do
     end
   end
 
-  defp read_threads_json("-") do
-    case IO.read(:stdio, :eof) do
-      content when is_binary(content) ->
-        decode_threads_json(content, "-")
-
-      :eof ->
-        {:error, :invalid_threads, "Threads stdin (-) does not contain valid JSON", %{path: "-"}}
-
-      {:error, reason} ->
-        {:error, :invalid_threads, "Unable to read threads from stdin (-): #{inspect(reason)}", %{path: "-"}}
-    end
-  end
-
   defp read_threads_json(path) do
-    case File.read(path) do
+    case read_input_text(path) do
       {:ok, content} ->
         decode_threads_json(content, path)
 
+      {:error, :eof} ->
+        {:error, :invalid_threads, "Threads stdin (-) does not contain valid JSON", %{path: "-"}}
+
       {:error, reason} ->
-        {:error, :invalid_threads, "Unable to read threads file #{path}: #{inspect(reason)}", %{path: path}}
+        source = if path == "-", do: "stdin (-)", else: "file #{path}"
+        {:error, :invalid_threads, "Unable to read threads from #{source}: #{inspect(reason)}", %{path: path}}
     end
   end
+
+  defp read_input_text("-") do
+    case IO.read(:stdio, :eof) do
+      content when is_binary(content) -> {:ok, content}
+      :eof -> {:error, :eof}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp read_input_text(path), do: File.read(path)
 
   defp decode_threads_json(content, path) do
     case Jason.decode(content) do
@@ -345,6 +373,112 @@ defmodule SymphonyT3.CLI do
 
       {:error, reason} ->
         {:error, :invalid_config, "Workflow prompt unavailable: #{inspect(reason)}", %{}}
+    end
+  end
+
+  defp parse_create_flags(args) do
+    strict = [title: :keep, body: :keep, body_file: :keep, status: :keep, label: :keep, assignee: :keep]
+
+    case OptionParser.parse(args, strict: strict) do
+      {opts, [], []} ->
+        build_create_attrs(opts)
+
+      _ ->
+        {:error, :usage,
+         "Usage: issue create --title <title> (--body <text> | --body-file <path|->) --status <state> [--label <name>] [--assignee <login>]",
+         %{}}
+    end
+  end
+
+  defp build_create_attrs(opts) do
+    with {:ok, title} <- extract_single_required_flag(Keyword.get_values(opts, :title), "--title"),
+         {:ok, body_source} <-
+           extract_body_source(Keyword.get_values(opts, :body), Keyword.get_values(opts, :body_file)),
+         {:ok, status} <- extract_single_required_flag(Keyword.get_values(opts, :status), "--status"),
+         {:ok, labels} <- parse_unique_values(Keyword.get_values(opts, :label), "--label", false),
+         {:ok, assignees} <- parse_unique_values(Keyword.get_values(opts, :assignee), "--assignee", true) do
+      {:ok, %{title: title, body_source: body_source, status: status, labels: labels, assignees: assignees}}
+    end
+  end
+
+  defp extract_single_required_flag([raw], flag_name), do: validate_non_empty_flag(raw, flag_name)
+
+  defp extract_single_required_flag([], flag_name) do
+    {:error, :usage, "#{flag_name} is required", %{flag: flag_name}}
+  end
+
+  defp extract_single_required_flag(_, flag_name) do
+    {:error, :usage, "#{flag_name} may only be specified once", %{flag: flag_name}}
+  end
+
+  defp extract_body_source([raw_body], []) do
+    with {:ok, body} <- validate_non_empty_flag(raw_body, "--body") do
+      {:ok, {:inline, body}}
+    end
+  end
+
+  defp extract_body_source([], [raw_path]) do
+    with {:ok, path} <- validate_non_empty_flag(raw_path, "--body-file") do
+      {:ok, {:file, path}}
+    end
+  end
+
+  defp extract_body_source(_, _) do
+    {:error, :usage, "Specify exactly one of --body or --body-file", %{}}
+  end
+
+  defp parse_unique_values(raw_values, flag_name, disallow_whitespace?) do
+    raw_values
+    |> Enum.reduce_while({:ok, []}, fn raw, {:ok, acc} ->
+      case validate_list_item(raw, flag_name, disallow_whitespace?) do
+        {:ok, cleaned} -> {:cont, {:ok, [cleaned | acc]}}
+        {:error, _, _, _} = err -> {:halt, err}
+      end
+    end)
+    |> finalize_unique_values()
+  end
+
+  defp finalize_unique_values({:ok, values}), do: {:ok, values |> Enum.reverse() |> Enum.uniq_by(&String.downcase/1)}
+  defp finalize_unique_values(error), do: error
+
+  defp validate_list_item(raw, flag_name, disallow_whitespace?) do
+    trimmed = String.trim(raw)
+
+    cond do
+      trimmed == "" ->
+        {:error, :usage, "#{flag_name} requires a non-empty value", %{flag: flag_name}}
+
+      disallow_whitespace? and String.match?(trimmed, ~r/\s/u) ->
+        {:error, :usage, "#{flag_name} cannot contain whitespace", %{flag: flag_name, value: trimmed}}
+
+      true ->
+        {:ok, trimmed}
+    end
+  end
+
+  defp resolve_create_body({:inline, body}), do: {:ok, body}
+
+  defp resolve_create_body({:file, path}) do
+    case read_input_text(path) do
+      {:ok, content} ->
+        validate_non_empty_flag(content, "--body-file")
+
+      {:error, :eof} ->
+        {:error, :usage, "--body-file (-) requires non-empty input on stdin", %{path: "-"}}
+
+      {:error, reason} ->
+        source = if path == "-", do: "stdin (-)", else: "file #{path}"
+        {:error, :usage, "Unable to read body from #{source}: #{inspect(reason)}", %{path: path}}
+    end
+  end
+
+  defp parse_enroll_flags(args) do
+    case OptionParser.parse(args, strict: [status: :keep]) do
+      {opts, [], []} ->
+        extract_single_required_flag(Keyword.get_values(opts, :status), "--status")
+
+      _ ->
+        {:error, :usage, "Usage: issue enroll <ref> --status <state>", %{}}
     end
   end
 

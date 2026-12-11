@@ -157,6 +157,70 @@ defmodule SymphonyT3.GitHubProject do
   }
   """
 
+  @repo_metadata_query """
+  query T3RepoCreateMetadata($owner: String!, $name: String!, $labelsAfter: String) {
+    repository(owner: $owner, name: $name) {
+      id
+      labels(first: 100, after: $labelsAfter) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          name
+        }
+      }
+    }
+  }
+  """
+
+  @user_by_login_query """
+  query T3UserByLogin($login: String!) {
+    user(login: $login) {
+      id
+      login
+    }
+  }
+  """
+
+  @create_issue_mutation """
+  mutation T3CreateIssue(
+    $repositoryId: ID!
+    $title: String!
+    $body: String!
+    $labelIds: [ID!]
+    $assigneeIds: [ID!]
+  ) {
+    createIssue(
+      input: {
+        repositoryId: $repositoryId
+        title: $title
+        body: $body
+        labelIds: $labelIds
+        assigneeIds: $assigneeIds
+      }
+    ) {
+      issue {
+        id
+        number
+        title
+        url
+      }
+    }
+  }
+  """
+
+  @add_project_item_mutation """
+  mutation T3AddProjectItem($projectId: ID!, $contentId: ID!) {
+    addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
+      item {
+        id
+      }
+    }
+  }
+  """
+
   @update_status_mutation """
   mutation T3UpdateStatus($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
     updateProjectV2ItemFieldValue(
@@ -229,6 +293,37 @@ defmodule SymphonyT3.GitHubProject do
          {:ok, issue} <- fetch_single_project_issue(config, token, parsed, field),
          :ok <- ensure_issue_open(issue) do
       apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to)
+    end
+  end
+
+  @spec create_issue(Config.t(), map()) :: {:ok, map()} | error_tuple()
+  def create_issue(%Config{} = config, %{title: title, body: body, status: raw_status} = attrs)
+      when is_binary(title) and is_binary(body) and is_binary(raw_status) do
+    labels = normalize_requested_values(Map.get(attrs, :labels, []))
+    assignees = normalize_requested_values(Map.get(attrs, :assignees, []))
+
+    with {:ok, token} <- fetch_token(config),
+         {:ok, field} <- resolve_status_field(config, token),
+         {:ok, option} <- select_field_option(field, raw_status),
+         {:ok, {repo_id, repo_labels}} <- fetch_repo_metadata(config, token, labels != [], nil, []),
+         {:ok, label_ids} <- resolve_label_ids(labels, repo_labels),
+         {:ok, assignee_ids} <- resolve_assignee_ids(config, token, assignees),
+         {:ok, created} <- execute_create_issue(config, token, repo_id, title, body, label_ids, assignee_ids) do
+      enroll_created_issue(config, token, field, option, created)
+    end
+  end
+
+  @spec enroll_issue(Config.t(), String.t(), String.t()) :: {:ok, map()} | error_tuple()
+  def enroll_issue(%Config{} = config, raw_ref, raw_status)
+      when is_binary(raw_ref) and is_binary(raw_status) do
+    with {:ok, parsed} <- parse_issue_ref(raw_ref, config),
+         {:ok, token} <- fetch_token(config),
+         {:ok, field} <- resolve_status_field(config, token),
+         {:ok, option} <- select_field_option(field, raw_status),
+         {:ok, {issue_node, project_items}} <- fetch_issue_with_items(config, token, parsed, field["name"], nil, []),
+         :ok <- check_labels_complete(issue_node),
+         :ok <- ensure_issue_open(%{ref: parsed.ref, issue_state: issue_node["state"]}) do
+      apply_or_skip_enrollment(config, token, parsed, field, option, issue_node, project_items)
     end
   end
 
@@ -648,6 +743,202 @@ defmodule SymphonyT3.GitHubProject do
           {:error, :tracker_error, "GitHub status update mutation returned no project item", %{item_id: item_id}}
       end
     end
+  end
+
+  defp normalize_requested_values(values) do
+    values
+    |> List.wrap()
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq_by(&String.downcase/1)
+  end
+
+  defp fetch_repo_metadata(config, token, need_labels?, cursor, acc) do
+    vars = %{owner: config.owner, name: config.repo, labelsAfter: cursor}
+
+    with {:ok, data} <- run_graphql(config, token, @repo_metadata_query, vars) do
+      extract_repo_metadata_page(config, token, need_labels?, data, acc)
+    end
+  end
+
+  defp extract_repo_metadata_page(config, token, need_labels?, data, acc) do
+    case Map.get(data, "repository") do
+      %{"id" => repo_id, "labels" => %{"nodes" => nodes, "pageInfo" => page}} when is_binary(repo_id) ->
+        collect_repo_labels(config, token, need_labels?, repo_id, nodes, page, acc)
+
+      _ ->
+        {:error, :not_found, "Repository #{config.repository} was not found", %{repository: config.repository}}
+    end
+  end
+
+  defp collect_repo_labels(_config, _token, false, repo_id, _nodes, _page, _acc), do: {:ok, {repo_id, []}}
+
+  defp collect_repo_labels(config, token, true, repo_id, nodes, page, acc) do
+    next_acc = acc ++ Enum.filter(List.wrap(nodes), &(is_map(&1) and is_binary(&1["name"])))
+
+    case next_cursor(page) do
+      :done -> {:ok, {repo_id, next_acc}}
+      {:next, next} -> fetch_repo_metadata(config, token, true, next, next_acc)
+      :invalid_cursor -> pagination_cursor_error()
+    end
+  end
+
+  defp resolve_label_ids([], _repo_labels), do: {:ok, nil}
+
+  defp resolve_label_ids(requested, repo_labels) do
+    by_name = Map.new(repo_labels, &{normalize_name(&1["name"]), &1["id"]})
+
+    {ids, missing} =
+      Enum.reduce(requested, {[], []}, fn name, {found, absent} ->
+        case Map.get(by_name, normalize_name(name)) do
+          id when is_binary(id) -> {[id | found], absent}
+          _ -> {found, [name | absent]}
+        end
+      end)
+
+    if missing == [] do
+      {:ok, Enum.reverse(ids)}
+    else
+      ordered = Enum.reverse(missing)
+
+      {:error, :not_found, "Repository labels not found: #{Enum.join(ordered, ", ")}", %{missing_labels: ordered}}
+    end
+  end
+
+  defp resolve_assignee_ids(_config, _token, []), do: {:ok, nil}
+
+  defp resolve_assignee_ids(config, token, logins) do
+    logins
+    |> Enum.reduce_while({:ok, []}, fn login, {:ok, acc} ->
+      case fetch_user_id(config, token, login) do
+        {:ok, id} -> {:cont, {:ok, [id | acc]}}
+        {:error, _, _, _} = err -> {:halt, err}
+      end
+    end)
+    |> finalize_resolved_ids()
+  end
+
+  defp finalize_resolved_ids({:ok, ids}), do: {:ok, Enum.reverse(ids)}
+  defp finalize_resolved_ids(error), do: error
+
+  defp fetch_user_id(config, token, login) do
+    with {:ok, data} <- run_graphql(config, token, @user_by_login_query, %{login: login}) do
+      case get_in(data, ["user", "id"]) do
+        id when is_binary(id) ->
+          {:ok, id}
+
+        _ ->
+          {:error, :not_found, "GitHub user #{login} was not found", %{login: login}}
+      end
+    end
+  end
+
+  defp execute_create_issue(config, token, repo_id, title, body, label_ids, assignee_ids) do
+    vars = %{
+      repositoryId: repo_id,
+      title: title,
+      body: body,
+      labelIds: label_ids,
+      assigneeIds: assignee_ids
+    }
+
+    with {:ok, data} <- run_graphql(config, token, @create_issue_mutation, vars) do
+      case get_in(data, ["createIssue", "issue"]) do
+        %{"id" => id, "number" => number, "url" => url} when is_binary(id) and is_integer(number) and is_binary(url) ->
+          ref = "#{config.owner}/#{config.repo}##{number}"
+          {:ok, %{id: id, number: number, ref: ref, url: url}}
+
+        _ ->
+          {:error, :tracker_error, "GitHub createIssue mutation returned no issue", %{repository: config.repository}}
+      end
+    end
+  end
+
+  defp enroll_created_issue(config, token, field, option, created) do
+    parsed = %{owner: config.owner, repo: config.repo, number: created.number, ref: created.ref}
+
+    with {:ok, item_id} <- execute_add_project_item(config, token, created.id),
+         :ok <- execute_status_mutation(config, token, item_id, field["id"], option["id"]),
+         {:ok, readback} <- fetch_single_project_issue(config, token, parsed, field),
+         {:ok, result} <- verify_enrollment_readback(readback, option["name"], true) do
+      {:ok, result}
+    else
+      {:error, code, message, details} ->
+        {:error, code, message,
+         Map.put(details, :created_issue, %{ref: created.ref, number: created.number, url: created.url})}
+    end
+  end
+
+  defp apply_or_skip_enrollment(config, token, parsed, field, option, issue_node, project_items) do
+    case find_project_items(project_items, config.project_id) do
+      [] ->
+        with {:ok, item_id} <- execute_add_project_item(config, token, issue_node["id"]) do
+          mutate_and_verify_enrollment(config, token, parsed, field, option, item_id, true)
+        end
+
+      [%{"id" => item_id} = existing_item] when is_binary(item_id) ->
+        {current_status, _} = extract_status(existing_item, field)
+
+        if same_name?(current_status, option["name"]) do
+          {:ok, build_enrollment_result(build_normalized_issue(config, issue_node, existing_item, field), false)}
+        else
+          mutate_and_verify_enrollment(config, token, parsed, field, option, item_id, false)
+        end
+
+      many ->
+        {:error, :ambiguous_binding,
+         "Issue #{parsed.ref} matched multiple items in GitHub Project #{config.project_id}",
+         %{ref: parsed.ref, project_id: config.project_id, count: length(many)}}
+    end
+  end
+
+  defp find_project_items(project_items, project_id) do
+    Enum.filter(project_items, &(get_in(&1, ["project", "id"]) == project_id))
+  end
+
+  defp mutate_and_verify_enrollment(config, token, parsed, field, option, item_id, enrolled?) do
+    with :ok <- execute_status_mutation(config, token, item_id, field["id"], option["id"]),
+         {:ok, readback} <- fetch_single_project_issue(config, token, parsed, field) do
+      verify_enrollment_readback(readback, option["name"], enrolled?)
+    end
+  end
+
+  defp execute_add_project_item(config, token, content_id) do
+    vars = %{projectId: config.project_id, contentId: content_id}
+
+    with {:ok, data} <- run_graphql(config, token, @add_project_item_mutation, vars) do
+      case get_in(data, ["addProjectV2ItemById", "item", "id"]) do
+        item_id when is_binary(item_id) ->
+          {:ok, item_id}
+
+        _ ->
+          {:error, :tracker_error, "GitHub addProjectV2ItemById mutation returned no project item",
+           %{project_id: config.project_id, content_id: content_id}}
+      end
+    end
+  end
+
+  defp verify_enrollment_readback(readback, expected_status, enrolled?) do
+    if same_name?(readback.state, expected_status) do
+      {:ok, build_enrollment_result(readback, enrolled?)}
+    else
+      {:error, :readback_mismatch, "Readback status #{inspect(readback.state)} did not match #{expected_status}",
+       %{ref: readback.ref, expected: expected_status, actual: readback.state}}
+    end
+  end
+
+  defp build_enrollment_result(issue, enrolled?) do
+    %{
+      ref: issue.ref,
+      number: issue.number,
+      title: issue.title,
+      url: issue.url,
+      status: issue.state,
+      labels: issue.labels,
+      assignees: issue.assignees,
+      project_item_id: issue.project_item_id,
+      enrolled: enrolled?
+    }
   end
 
   defp next_cursor(%{"hasNextPage" => true, "endCursor" => cursor}) when is_binary(cursor) and cursor != "" do

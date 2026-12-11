@@ -10,6 +10,7 @@ const PROJECT_ID = 'PVT_smoke_1';
 const FIELD_ID = 'PVTSSF_status_1';
 
 const OPTIONS = [
+  { id: 'opt-backlog', name: 'Backlog' },
   { id: 'opt-todo', name: 'Todo' },
   { id: 'opt-progress', name: 'In Progress' },
   { id: 'opt-rework', name: 'Rework' },
@@ -17,6 +18,32 @@ const OPTIONS = [
   { id: 'opt-test', name: 'Test' },
   { id: 'opt-done', name: 'Done' },
 ];
+
+const REPO_LABELS = [
+  { id: 'L_enh', name: 'enhancement' },
+  { id: 'L_agent', name: 'scope:agent' },
+  { id: 'L_followup', name: 'triage:follow-up' },
+];
+
+const USERS = [{ id: 'U_fuyou', login: 'fuyou-lxm' }];
+let nextIssueNumber = 10;
+const unattachedIssues = new Map([
+  [
+    77,
+    {
+      id: 'I_77',
+      number: 77,
+      title: '[缺陷][PowerAgent] Unattached smoke issue',
+      body: 'Already created externally',
+      issueState: 'OPEN',
+      status: null,
+      statusUpdatedAt: '2026-12-09T07:00:00Z',
+      itemId: 'PVTI_77',
+      labels: ['bug'],
+      assignees: ['fuyou-lxm'],
+    },
+  ],
+]);
 
 const issuesState = new Map([
   [1, { id: 'I_1', number: 1, title: '[缺陷][PC智能问答台账] Ship planner', body: 'Build V3', issueState: 'OPEN', status: 'Todo', statusUpdatedAt: '2026-12-09T04:00:00Z', itemId: 'PVTI_1', assignees: ['fuyou-lxm'] }],
@@ -98,6 +125,7 @@ const server = createServer((req, res) => {
     } else if (query.includes('T3GetIssue')) {
       assert.ok(query.includes('assignees(first: 20)'), 'Expected T3GetIssue to request assignees');
       const entry = issuesState.get(variables.number);
+      const unattached = unattachedIssues.get(variables.number);
       if (variables.number === 99) {
         const node = toIssueNode({ id: 'I_99', number: 99, title: 'Dup', body: '', issueState: 'OPEN' });
         node.projectItems = {
@@ -108,10 +136,18 @@ const server = createServer((req, res) => {
           ],
         };
         payload = { data: { repository: { issue: node } } };
+      } else if (unattached) {
+        const node = toIssueNode(unattached);
+        node.labels = { pageInfo: { hasNextPage: false }, nodes: (unattached.labels ?? []).map((name) => ({ name })) };
+        node.projectItems = { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] };
+        payload = { data: { repository: { issue: node } } };
       } else if (!entry) {
         payload = { data: { repository: { issue: null } } };
       } else {
         const node = toIssueNode(entry);
+        if (entry.labels) {
+          node.labels = { pageInfo: { hasNextPage: false }, nodes: entry.labels.map((name) => ({ name })) };
+        }
         node.projectItems = {
           pageInfo: { hasNextPage: false, endCursor: null },
           nodes: [
@@ -128,6 +164,56 @@ const server = createServer((req, res) => {
           ],
         };
         payload = { data: { repository: { issue: node } } };
+      }
+    } else if (query.includes('T3RepoCreateMetadata')) {
+      payload = {
+        data: {
+          repository: {
+            id: 'R_smoke_1',
+            labels: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: REPO_LABELS },
+          },
+        },
+      };
+    } else if (query.includes('T3UserByLogin')) {
+      const user = USERS.find((u) => u.login.toLowerCase() === variables.login.toLowerCase()) ?? null;
+      payload = { data: { user } };
+    } else if (query.includes('T3CreateIssue')) {
+      const num = nextIssueNumber++;
+      const labels = (variables.labelIds ?? []).map((id) => REPO_LABELS.find((l) => l.id === id).name);
+      const assignees = (variables.assigneeIds ?? []).map((id) => USERS.find((u) => u.id === id).login);
+      const created = {
+        id: `I_${num}`,
+        number: num,
+        title: variables.title,
+        body: variables.body,
+        issueState: 'OPEN',
+        status: null,
+        statusUpdatedAt: '2026-12-09T08:00:00Z',
+        itemId: `PVTI_${num}`,
+        labels,
+        assignees,
+      };
+      unattachedIssues.set(num, created);
+      payload = {
+        data: {
+          createIssue: {
+            issue: {
+              id: created.id,
+              number: num,
+              title: created.title,
+              url: `https://github.com/Acme/PowerAgent/issues/${num}`,
+            },
+          },
+        },
+      };
+    } else if (query.includes('T3AddProjectItem')) {
+      const match = Array.from(unattachedIssues.values()).find((e) => e.id === variables.contentId);
+      if (!match) {
+        payload = { data: { addProjectV2ItemById: { item: null } } };
+      } else {
+        unattachedIssues.delete(match.number);
+        issuesState.set(match.number, match);
+        payload = { data: { addProjectV2ItemById: { item: { id: match.itemId } } } };
       }
     } else if (query.includes('T3UpdateStatus')) {
       mutationsCount += 1;
@@ -258,6 +344,8 @@ Broken {{ missing_var }}
   assert.equal(help.code, 0);
   assert.equal(help.body.ok, true);
   assert.ok(help.body.data.commands.includes('plan --threads <path|->'));
+  assert.ok(help.body.data.commands.some((cmd) => cmd.startsWith('issue create ')));
+  assert.ok(help.body.data.commands.includes('issue enroll <ref> --status <state>'));
 
   const doctor = await runCli([`--workflow=${workflowPath}`, 'doctor']);
   assert.equal(doctor.code, 0);
@@ -636,6 +724,90 @@ Broken {{ missing_var }}
   const usage = await runCli(['--workflow', workflowPath, 'bogus']);
   assert.equal(usage.code, 2);
   assert.equal(usage.body.error.code, 'usage');
+
+  const createdIssue = await runCli(
+    [
+      '--workflow',
+      filteredWorkflowPath,
+      'issue',
+      'create',
+      '--title',
+      '[改进][PowerAgent] 补齐手工会话收口纳管',
+      '--body-file',
+      '-',
+      '--status',
+      'In Review',
+      '--assignee',
+      'fuyou-lxm',
+      '--label',
+      'enhancement',
+      '--label',
+      'scope:agent',
+      '--label',
+      'triage:follow-up',
+    ],
+    '## 问题与背景\nSmoke body.'
+  );
+  assert.equal(createdIssue.code, 0);
+  assert.equal(createdIssue.body.data.ref, 'Acme/PowerAgent#10');
+  assert.equal(createdIssue.body.data.short_title, 'K-10 · 补齐手工会话收口纳管');
+  assert.equal(createdIssue.body.data.status, 'In Review');
+  assert.equal(createdIssue.body.data.enrolled, true);
+  assert.deepEqual(createdIssue.body.data.labels, ['enhancement', 'scope:agent', 'triage:follow-up']);
+  assert.deepEqual(createdIssue.body.data.assignees, ['fuyou-lxm']);
+
+  const freshEnrolled = await runCli([
+    '--workflow',
+    filteredWorkflowPath,
+    'issue',
+    'enroll',
+    'Acme/PowerAgent#77',
+    '--status',
+    'In Review',
+  ]);
+  assert.equal(freshEnrolled.code, 0);
+  assert.equal(freshEnrolled.body.data.status, 'In Review');
+  assert.equal(freshEnrolled.body.data.enrolled, true);
+  assert.equal(freshEnrolled.body.data.short_title, 'K-77 · Unattached smoke issue');
+
+  const closedEnroll = await runCli([
+    '--workflow',
+    filteredWorkflowPath,
+    'issue',
+    'enroll',
+    'Acme/PowerAgent#3',
+    '--status',
+    'Todo',
+  ]);
+  assert.equal(closedEnroll.code, 5);
+  assert.equal(closedEnroll.body.error.code, 'issue_closed');
+
+  const reEnrolled = await runCli([
+    '--workflow',
+    filteredWorkflowPath,
+    'issue',
+    'enroll',
+    'Acme/PowerAgent#10',
+    '--status',
+    'Test',
+  ]);
+  assert.equal(reEnrolled.code, 0);
+  assert.equal(reEnrolled.body.data.status, 'Test');
+  assert.equal(reEnrolled.body.data.enrolled, false);
+  assert.equal(reEnrolled.body.data.short_title, 'K-10 · 补齐手工会话收口纳管');
+
+  const idempotentEnroll = await runCli([
+    '--workflow',
+    filteredWorkflowPath,
+    'issue',
+    'enroll',
+    'Acme/PowerAgent#10',
+    '--status',
+    'Test',
+  ]);
+  assert.equal(idempotentEnroll.code, 0);
+  assert.equal(idempotentEnroll.body.data.status, 'Test');
+  assert.equal(idempotentEnroll.body.data.enrolled, false);
 
   skipMutationPersist = true;
   const mismatch = await runCli([

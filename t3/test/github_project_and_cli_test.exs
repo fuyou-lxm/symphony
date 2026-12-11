@@ -27,14 +27,14 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       |> send_resp(http_status, Jason.encode!(payload))
     end
 
+    defp handle(_query, _vars, %{mode: :http_500} = state), do: {{500, %{"message" => "server error"}}, state}
+
+    defp handle(_query, _vars, %{mode: :transport_gql_error} = state) do
+      {{200, %{"errors" => [%{"message" => "rate limited"}, %{"code" => 99}]}}, state}
+    end
+
     defp handle(query, vars, state) do
       cond do
-        state.mode == :http_500 ->
-          {{500, %{"message" => "server error"}}, state}
-
-        state.mode == :transport_gql_error ->
-          {{200, %{"errors" => [%{"message" => "rate limited"}, %{"code" => 99}]}}, state}
-
         String.contains?(query, "T3ProjectFields") ->
           {handle_project_fields(vars, state), state}
 
@@ -44,8 +44,158 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
         String.contains?(query, "T3GetIssue") ->
           {handle_get_issue(vars, state), state}
 
+        String.contains?(query, "T3RepoCreateMetadata") ->
+          {handle_repo_metadata(vars, state), state}
+
+        String.contains?(query, "T3UserByLogin") ->
+          {handle_user_by_login(vars, state), state}
+
+        String.contains?(query, "T3CreateIssue") ->
+          handle_create_issue(vars, state)
+
+        String.contains?(query, "T3AddProjectItem") ->
+          handle_add_project_item(vars, state)
+
         String.contains?(query, "T3UpdateStatus") ->
           handle_update_status(vars, state)
+      end
+    end
+
+    defp handle_repo_metadata(vars, state) do
+      cond do
+        state.repo_missing ->
+          {200, %{"data" => %{"repository" => nil}}}
+
+        state.bad_labels_cursor ->
+          repo = %{
+            "id" => "R_1",
+            "labels" => %{"pageInfo" => %{"hasNextPage" => true, "endCursor" => ""}, "nodes" => []}
+          }
+
+          {200, %{"data" => %{"repository" => repo}}}
+
+        vars["labelsAfter"] == nil ->
+          repo = %{
+            "id" => "R_1",
+            "labels" => %{
+              "pageInfo" => %{"hasNextPage" => true, "endCursor" => "labels-p2"},
+              "nodes" => Enum.take(state.repo_labels, 1)
+            }
+          }
+
+          {200, %{"data" => %{"repository" => repo}}}
+
+        vars["labelsAfter"] == "labels-p2" ->
+          repo = %{
+            "id" => "R_1",
+            "labels" => %{
+              "pageInfo" => %{"hasNextPage" => false, "endCursor" => nil},
+              "nodes" => Enum.drop(state.repo_labels, 1)
+            }
+          }
+
+          {200, %{"data" => %{"repository" => repo}}}
+      end
+    end
+
+    defp handle_user_by_login(vars, state) do
+      login = vars["login"]
+
+      cond do
+        state.user_gql_not_found ->
+          {200,
+           %{
+             "data" => %{"user" => nil},
+             "errors" => [
+               %{"type" => "NOT_FOUND", "message" => "Could not resolve to a User with the login of '#{login}'."}
+             ]
+           }}
+
+        user = Enum.find(state.users, &(String.downcase(&1["login"]) == String.downcase(login))) ->
+          {200, %{"data" => %{"user" => user}}}
+
+        true ->
+          {200, %{"data" => %{"user" => nil}}}
+      end
+    end
+
+    defp handle_create_issue(vars, state) do
+      if state.create_issue_nil do
+        {{200, %{"data" => %{"createIssue" => %{"issue" => nil}}}}, state}
+      else
+        number = state.next_issue_number
+        label_nodes = resolve_mock_label_nodes(vars["labelIds"], state.repo_labels)
+        assignee_logins = resolve_mock_assignee_logins(vars["assigneeIds"], state.users)
+
+        issue_node =
+          issue_content(number, "Acme/PowerAgent", "OPEN", vars["title"], false, assignee_logins)
+          |> Map.put("body", vars["body"])
+          |> Map.put("labels", %{"pageInfo" => %{"hasNextPage" => false}, "nodes" => label_nodes})
+
+        next_state = %{
+          state
+          | next_issue_number: number + 1,
+            extra_repo_issues: Map.put(state.extra_repo_issues, number, {issue_node, []}),
+            created_issues: [vars | state.created_issues]
+        }
+
+        reply =
+          {200,
+           %{
+             "data" => %{
+               "createIssue" => %{
+                 "issue" => %{
+                   "id" => issue_node["id"],
+                   "number" => number,
+                   "title" => issue_node["title"],
+                   "url" => issue_node["url"]
+                 }
+               }
+             }
+           }}
+
+        {reply, next_state}
+      end
+    end
+
+    defp resolve_mock_label_nodes(nil, _repo_labels), do: []
+
+    defp resolve_mock_label_nodes(ids, repo_labels) when is_list(ids) do
+      by_id = Map.new(repo_labels, &{&1["id"], %{"name" => &1["name"]}})
+      Enum.map(ids, &Map.fetch!(by_id, &1))
+    end
+
+    defp resolve_mock_assignee_logins(nil, _users), do: []
+
+    defp resolve_mock_assignee_logins(ids, users) when is_list(ids) do
+      by_id = Map.new(users, &{&1["id"], &1["login"]})
+      Enum.map(ids, &Map.fetch!(by_id, &1))
+    end
+
+    defp handle_add_project_item(vars, state) do
+      if state.add_item_nil do
+        {{200, %{"data" => %{"addProjectV2ItemById" => %{"item" => nil}}}}, state}
+      else
+        content_id = vars["contentId"]
+
+        {number, {issue_node, _existing_items}} =
+          Enum.find(state.extra_repo_issues, fn {_num, {node, _}} -> node["id"] == content_id end)
+
+        item_id = "PVTI_#{number}"
+
+        new_item = %{
+          "id" => item_id,
+          "fieldValueByName" => nil,
+          "content" => issue_node
+        }
+
+        next_state = %{
+          state
+          | items: state.items ++ [new_item],
+            extra_repo_issues: Map.delete(state.extra_repo_issues, number)
+        }
+
+        {{200, %{"data" => %{"addProjectV2ItemById" => %{"item" => %{"id" => item_id}}}}}, next_state}
       end
     end
 
@@ -331,6 +481,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
         "id" => "PVTSSF_status",
         "name" => "Status",
         "options" => [
+          %{"id" => "opt-backlog", "name" => "Backlog"},
           %{"id" => "opt-todo", "name" => "Todo"},
           %{"id" => "opt-progress", "name" => "In Progress"},
           %{"id" => "opt-rework", "name" => "Rework"},
@@ -384,6 +535,22 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
         project_item("PVTI_40", 40, nil, title: nil, assignees: :omit)
       ],
       extra_repo_issues: %{},
+      repo_labels: [
+        %{"id" => "L_enh", "name" => "enhancement"},
+        %{"id" => "L_agent", "name" => "scope:agent"},
+        %{"id" => "L_followup", "name" => "triage:follow-up"}
+      ],
+      users: [
+        %{"id" => "U_fuyou", "login" => "fuyou-lxm"},
+        %{"id" => "U_roadray", "login" => "roadray1999"}
+      ],
+      next_issue_number: 226,
+      repo_missing: false,
+      bad_labels_cursor: false,
+      user_gql_not_found: false,
+      create_issue_nil: false,
+      add_item_nil: false,
+      created_issues: [],
       mode: :normal,
       project_missing: false,
       items_project_missing: false,
@@ -464,7 +631,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert report.assignees == nil
     assert report.status_field_id == "PVTSSF_status"
     assert report.status_field_name == "Status"
-    assert length(report.options) == 6
+    assert length(report.options) == 7
     assert report.runtime == %{symphony_started: false, phoenix_started: false, orchestrator_started: false}
 
     by_id_cfg = %{
@@ -733,6 +900,365 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
              GitHubProject.set_status(ctx.config, "Acme/PowerAgent#10", "In Progress", "In Review")
   end
 
+  test "issue create and enroll validate inputs, create/enroll atomically with readback, and expose created_issue on partial failure",
+       ctx do
+    body_path = Path.join(ctx.dir, "issue_body.md")
+    File.write!(body_path, "## 问题与背景\nBody from file.")
+
+    prefixed_wf = Path.join(ctx.dir, "PREFIXED_WORKFLOW.md")
+
+    File.write!(
+      prefixed_wf,
+      """
+      ---
+      t3:
+        repository: Acme/PowerAgent
+        project_id: PVT_1
+        thread_title_prefix: K
+        endpoint: #{ctx.endpoint}
+        states:
+          dispatch: [Todo]
+          in_progress: [In Progress]
+          resume: [Rework]
+          hold: [In Review, Test]
+          terminal: [Done]
+      ---
+      Prompt {{ issue.identifier }}
+      """
+    )
+
+    assert {:ok, created} =
+             CLI.evaluate([
+               "--workflow",
+               prefixed_wf,
+               "issue",
+               "create",
+               "--title",
+               "[改进][PowerAgent] 补齐建单入板命令",
+               "--body-file",
+               body_path,
+               "--status",
+               "in review",
+               "--label",
+               "ENHANCEMENT",
+               "--label",
+               "enhancement",
+               "--label",
+               "scope:agent",
+               "--label",
+               "triage:follow-up",
+               "--assignee",
+               "FUYOU-LXM",
+               "--assignee",
+               "fuyou-lxm"
+             ])
+
+    assert created == %{
+             ref: "Acme/PowerAgent#226",
+             number: 226,
+             title: "[改进][PowerAgent] 补齐建单入板命令",
+             short_title: "K-226 · 补齐建单入板命令",
+             url: "https://github.com/Acme/PowerAgent/issues/226",
+             status: "In Review",
+             labels: ["enhancement", "scope:agent", "triage:follow-up"],
+             assignees: ["fuyou-lxm"],
+             project_item_id: "PVTI_226",
+             enrolled: true
+           }
+
+    assert [
+             %{
+               "labelIds" => ["L_enh", "L_agent", "L_followup"],
+               "assigneeIds" => ["U_fuyou"]
+             }
+           ] = Agent.get(ctx.agent, & &1.created_issues)
+
+    {:ok, stdin_body} = StringIO.open("## 现象与影响\nBody from stdin.")
+
+    stdin_created =
+      with_group_leader(stdin_body, fn ->
+        CLI.evaluate([
+          "--workflow",
+          ctx.workflow_path,
+          "issue",
+          "create",
+          "--title",
+          "Backlog issue without labels",
+          "--body-file",
+          "-",
+          "--status",
+          "Backlog"
+        ])
+      end)
+
+    StringIO.close(stdin_body)
+
+    assert {:ok,
+            %{
+              ref: "Acme/PowerAgent#227",
+              short_title: "#227 · Backlog issue without l…",
+              status: "Backlog",
+              labels: [],
+              assignees: [],
+              enrolled: true
+            }} = stdin_created
+
+    assert %{"labelIds" => nil, "assigneeIds" => nil} = hd(Agent.get(ctx.agent, & &1.created_issues))
+
+    assert {:ok, %{ref: "Acme/PowerAgent#228", status: "Todo", enrolled: true}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "create",
+               "--title",
+               "Inline body issue",
+               "--body",
+               "Inline body",
+               "--status",
+               "Todo"
+             ])
+
+    # Fail-fast before createIssue: unknown status, missing label/user/repo, bad cursor
+    created_before_errors = length(Agent.get(ctx.agent, & &1.created_issues))
+
+    assert {:error, :ambiguous_binding, _, %{option: "Bogus"}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "create",
+               "--title",
+               "Bad status",
+               "--body",
+               "Body",
+               "--status",
+               "Bogus"
+             ])
+
+    assert {:error, :not_found, _, %{missing_labels: ["nonexistent"]}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "create",
+               "--title",
+               "Bad label",
+               "--body",
+               "Body",
+               "--status",
+               "Todo",
+               "--label",
+               "enhancement",
+               "--label",
+               "nonexistent"
+             ])
+
+    assert {:error, :not_found, _, %{login: "ghost-user"}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "create",
+               "--title",
+               "Bad assignee",
+               "--body",
+               "Body",
+               "--status",
+               "Todo",
+               "--assignee",
+               "ghost-user"
+             ])
+
+    Agent.update(ctx.agent, &%{&1 | user_gql_not_found: true})
+
+    assert {:error, :not_found, _, _} =
+             GitHubProject.create_issue(ctx.config, %{
+               title: "Missing user GQL error",
+               body: "Body",
+               status: "Todo",
+               assignees: ["ghost-gql"]
+             })
+
+    Agent.update(ctx.agent, &%{&1 | user_gql_not_found: false, repo_missing: true})
+
+    assert {:error, :not_found, _, %{repository: "Acme/PowerAgent"}} =
+             GitHubProject.create_issue(ctx.config, %{title: "X", body: "Y", status: "Todo"})
+
+    Agent.update(ctx.agent, &%{&1 | repo_missing: false, bad_labels_cursor: true})
+
+    assert {:error, :tracker_error, _, _} =
+             GitHubProject.create_issue(ctx.config, %{title: "X", body: "Y", status: "Todo", labels: ["enhancement"]})
+
+    Agent.update(ctx.agent, &%{&1 | bad_labels_cursor: false, create_issue_nil: true})
+
+    assert {:error, :tracker_error, _, _} =
+             GitHubProject.create_issue(ctx.config, %{title: "X", body: "Y", status: "Todo"})
+
+    assert length(Agent.get(ctx.agent, & &1.created_issues)) == created_before_errors
+
+    # Partial failure after createIssue exposes created_issue for safe enroll recovery
+    Agent.update(ctx.agent, &%{&1 | create_issue_nil: false, add_item_nil: true})
+
+    assert {:error, :tracker_error, _,
+            %{
+              created_issue: %{
+                ref: "Acme/PowerAgent#229",
+                number: 229,
+                url: "https://github.com/Acme/PowerAgent/issues/229"
+              }
+            }} =
+             GitHubProject.create_issue(ctx.config, %{title: "Recoverable issue", body: "Body", status: "In Review"})
+
+    # Recover via issue enroll on unattached issue #229
+    Agent.update(ctx.agent, &%{&1 | add_item_nil: false})
+
+    assert {:ok,
+            %{
+              ref: "Acme/PowerAgent#229",
+              short_title: "K-229 · Recoverable issue",
+              status: "In Review",
+              enrolled: true
+            }} =
+             CLI.evaluate([
+               "--workflow",
+               prefixed_wf,
+               "issue",
+               "enroll",
+               "Acme/PowerAgent#229",
+               "--status",
+               "In Review"
+             ])
+
+    # Idempotent enroll when already at target status does not mutate or churn status_updated_at
+    mutations_before_noop = length(Agent.get(ctx.agent, & &1.mutations))
+
+    assert {:ok, %{ref: "Acme/PowerAgent#229", status: "In Review", enrolled: false}} =
+             CLI.evaluate([
+               "--workflow",
+               prefixed_wf,
+               "issue",
+               "enroll",
+               "Acme/PowerAgent#229",
+               "--status",
+               "in review"
+             ])
+
+    assert length(Agent.get(ctx.agent, & &1.mutations)) == mutations_before_noop
+
+    # Re-enroll already attached issue #229 to a different status
+    assert {:ok, %{ref: "Acme/PowerAgent#229", status: "Test", enrolled: false}} =
+             CLI.evaluate(["--workflow", prefixed_wf, "issue", "enroll", "Acme/PowerAgent#229", "--status", "Test"])
+
+    assert length(Agent.get(ctx.agent, & &1.mutations)) == mutations_before_noop + 1
+
+    # Closed issue cannot be enrolled or moved
+    assert {:error, :issue_closed, _, %{ref: "Acme/PowerAgent#30", issue_state: "CLOSED"}} =
+             CLI.evaluate(["--workflow", prefixed_wf, "issue", "enroll", "Acme/PowerAgent#30", "--status", "Todo"])
+
+    # Enroll readback mismatch and ambiguous duplicate project items
+    Agent.update(ctx.agent, &%{&1 | skip_mutation_apply: true})
+
+    assert {:error, :readback_mismatch, _, %{expected: "Done", actual: "Test"}} =
+             GitHubProject.enroll_issue(ctx.config, "Acme/PowerAgent#229", "Done")
+
+    Agent.update(ctx.agent, fn s ->
+      ambiguous_items = [
+        %{"id" => "PVTI_88a", "project" => %{"id" => "PVT_1"}, "fieldValueByName" => nil},
+        %{"id" => "PVTI_88b", "project" => %{"id" => "PVT_1"}, "fieldValueByName" => nil}
+      ]
+
+      ambiguous = {FakeGitHubServer.issue_content(88, "Acme/PowerAgent", "OPEN", "Dup", false), ambiguous_items}
+      %{s | skip_mutation_apply: false, extra_repo_issues: Map.put(s.extra_repo_issues, 88, ambiguous)}
+    end)
+
+    assert {:error, :ambiguous_binding, _, %{count: 2}} =
+             GitHubProject.enroll_issue(ctx.config, "Acme/PowerAgent#88", "Todo")
+
+    blank_body_path = Path.join(ctx.dir, "blank_body.md")
+    File.write!(blank_body_path, "   \n\t ")
+
+    # CLI usage validation for issue create and issue enroll
+    for bad_args <- [
+          ["issue", "create", "--unknown", "1"],
+          ["issue", "create", "--body", "b", "--status", "Todo"],
+          ["issue", "create", "--title", "a", "--title", "b", "--body", "b", "--status", "Todo"],
+          ["issue", "create", "--title", "a", "--status", "Todo"],
+          ["issue", "create", "--title", "a", "--body", "   ", "--status", "Todo"],
+          ["issue", "create", "--title", "a", "--body", "b1", "--body", "b2", "--status", "Todo"],
+          ["issue", "create", "--title", "a", "--body-file", body_path, "--body-file", body_path, "--status", "Todo"],
+          ["issue", "create", "--title", "a", "--body", "b", "--body-file", body_path, "--status", "Todo"],
+          ["issue", "create", "--title", "a", "--body-file", blank_body_path, "--status", "Todo"],
+          ["issue", "create", "--title", "a", "--body", "b"],
+          ["issue", "create", "--title", "a", "--body", "b", "--status", "   "],
+          ["issue", "create", "--title", "a", "--body", "b", "--status", "Todo", "--status", "Done"],
+          ["issue", "create", "--title", "a", "--body", "b", "--status", "Todo", "--label", "  "],
+          ["issue", "create", "--title", "a", "--body", "b", "--status", "Todo", "--assignee", "  "],
+          ["issue", "create", "--title", "a", "--body", "b", "--status", "Todo", "--assignee", "bad login"],
+          ["issue", "create", "--title", "a", "--body-file", Path.join(ctx.dir, "missing.md"), "--status", "Todo"],
+          ["issue", "enroll", "Acme/PowerAgent#10"],
+          ["issue", "enroll", "Acme/PowerAgent#10", "--bad", "1"],
+          ["issue", "enroll", "bad-ref", "--status", "Todo"]
+        ] do
+      assert {:error, :usage, _, _} = CLI.evaluate(["--workflow", ctx.workflow_path | bad_args])
+    end
+
+    assert {:error, :not_found, _, _} =
+             CLI.evaluate(["--workflow", ctx.workflow_path, "issue", "enroll", "Other/Repo#10", "--status", "Todo"])
+
+    assert {:error, :not_found, _, _} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "enroll",
+               "Acme/PowerAgent#404",
+               "--status",
+               "Todo"
+             ])
+
+    {:ok, empty_io} = StringIO.open("")
+
+    empty_stdin_create =
+      with_group_leader(empty_io, fn ->
+        CLI.evaluate([
+          "--workflow",
+          ctx.workflow_path,
+          "issue",
+          "create",
+          "--title",
+          "Empty stdin",
+          "--body-file",
+          "-",
+          "--status",
+          "Todo"
+        ])
+      end)
+
+    StringIO.close(empty_io)
+    assert {:error, :usage, _, %{path: "-"}} = empty_stdin_create
+
+    err_leader = spawn_failing_io_leader(:ebadf)
+
+    err_stdin_create =
+      with_group_leader(err_leader, fn ->
+        CLI.evaluate([
+          "--workflow",
+          ctx.workflow_path,
+          "issue",
+          "create",
+          "--title",
+          "Err stdin",
+          "--body-file",
+          "-",
+          "--status",
+          "Todo"
+        ])
+      end)
+
+    assert {:error, :usage, _, %{path: "-"}} = err_stdin_create
+  end
+
   defp with_group_leader(gl_pid, fun) do
     orig_gl = Process.group_leader()
     Process.group_leader(self(), gl_pid)
@@ -985,6 +1511,8 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
        ctx do
     assert {:ok, %{name: "symphony-t3", commands: commands}} = CLI.evaluate(["--help"])
     assert "plan --threads <path|->" in commands
+    assert Enum.any?(commands, &String.starts_with?(&1, "issue create "))
+    assert "issue enroll <ref> --status <state>" in commands
     assert {:ok, %{name: "symphony-t3"}} = CLI.evaluate(["-h"])
     assert {:ok, {:ok, %{config: %{type: :standard_error}}}} = {:ok, :logger.get_handler_config(:default)}
 
