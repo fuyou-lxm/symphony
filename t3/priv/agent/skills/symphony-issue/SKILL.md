@@ -112,3 +112,15 @@ Run these steps only when this ad-hoc thread is the delivery Run for the new iss
    `t3_thread_group(action: "group", group: {id: "<group-id>", name: "Symphony"})`
 
 After you adopt this thread, Symphony recognizes it on the next tick, resumes it on `Rework`, and archives it on `Done` or issue close.
+
+## Return a completion handoff in T3
+
+After filing (and adopting in Mode 2), reply in the current T3 thread with a short handoff so the operator can act without opening GitHub first:
+
+- **Mode 1 (New work)**: Report the new issue reference and URL, the Project `Status`, the applied labels and assignee, and confirm that `link_issue` ran without adding the thread to the `Symphony` group.
+- **Mode 2 (Hand-in)**: Report these five items in order:
+  1. Issue reference, URL, and current Project `Status` (such as `In Review` or `Test`).
+  2. Pull request URL (if created), branch name, and head commit SHA.
+  3. Verification results and any unverified scenarios.
+  4. Adoption status: `link_issue` attached, thread renamed to `data.short_title`, and thread placed in the `Symphony` group.
+  5. Next human gate (review, merge, or post-merge verification) or any open blocker.

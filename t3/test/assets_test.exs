@@ -50,6 +50,8 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(issue_body, "t3_thread_group")
     assert String.contains?(issue_body, ~s(action: "ungroup"))
     assert String.contains?(issue_body, ~s(name: "Symphony"))
+    assert String.contains?(issue_body, "Return a completion handoff in T3")
+    assert String.contains?(issue_body, "Next human gate")
 
     assert String.contains?(
              skill_body,
