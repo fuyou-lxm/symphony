@@ -1774,4 +1774,70 @@ defmodule SymphonyT3.PlanTest do
     assert {:error, :invalid_threads, _, _} =
              Plan.parse_snapshot([%{"threadId" => "t-1", "status" => "idle"}], minimal_remote_cfg)
   end
+
+  test "multi-worker dispatch balances unmatched and overflow issues proportionally by used/max ratio" do
+    balanced_cfg =
+      build_config(5, %{
+        "workers" => [
+          %{
+            "id" => "ming",
+            "t3_project_id" => "proj-ming",
+            "max_concurrent_agents" => 5,
+            "preferred_assignees" => ["fuyou-lxm"]
+          },
+          %{
+            "id" => "kang",
+            "environment_id" => "env-kang",
+            "t3_project_id" => "proj-kang",
+            "max_concurrent_agents" => 2,
+            "preferred_assignees" => ["roadray1999"]
+          }
+        ]
+      })
+
+    # 7 unassigned Todo issues distribute in exact 5:2 proportional ratio:
+    # 1: ming (0/5 vs 0/2 tie -> ming)
+    # 2: kang (1/5=20% vs 0/2=0% -> kang)
+    # 3: ming (1/5=20% vs 1/2=50% -> ming)
+    # 4: ming (2/5=40% vs 1/2=50% -> ming)
+    # 5: kang (3/5=60% vs 1/2=50% -> kang)
+    # 6: ming (kang full -> ming)
+    # 7: ming (kang full -> ming)
+    issues = Enum.map(1..8, &issue(&1, "Todo", assignees: []))
+    result = Plan.compute(issues, [], balanced_cfg)
+
+    assert Enum.map(result.actions, &{&1.issue_ref, &1.worker}) == [
+             {"Acme/PowerAgent#1", "ming"},
+             {"Acme/PowerAgent#2", "kang"},
+             {"Acme/PowerAgent#3", "ming"},
+             {"Acme/PowerAgent#4", "ming"},
+             {"Acme/PowerAgent#5", "kang"},
+             {"Acme/PowerAgent#6", "ming"},
+             {"Acme/PowerAgent#7", "ming"}
+           ]
+
+    assert result.summary.dispatched == 7
+    assert result.summary.skipped_capacity == 1
+
+    # When ming already has 2/5 (40%) and kang has 0/2 (0%), an unassigned issue goes to kang first,
+    # while a fuyou-lxm issue still respects preferred_assignees -> ming
+    preloaded_threads = [
+      %{managed: true, worker: "ming", thread_id: "t-10", status: "running", issue_ref: "Acme/PowerAgent#10"},
+      %{managed: true, worker: "ming", thread_id: "t-11", status: "running", issue_ref: "Acme/PowerAgent#11"}
+    ]
+
+    mixed_issues = [
+      issue(10, "In Progress"),
+      issue(11, "In Progress"),
+      issue(20, "Todo", assignees: []),
+      issue(21, "Todo", assignees: ["fuyou-lxm"])
+    ]
+
+    mixed_result = Plan.compute(mixed_issues, preloaded_threads, balanced_cfg)
+
+    assert Enum.map(mixed_result.actions, &{&1.issue_ref, &1.worker}) == [
+             {"Acme/PowerAgent#20", "kang"},
+             {"Acme/PowerAgent#21", "ming"}
+           ]
+  end
 end

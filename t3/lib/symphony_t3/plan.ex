@@ -1032,7 +1032,22 @@ defmodule SymphonyT3.Plan do
         not MapSet.member?(unavailable_set, worker.id) and Map.fetch!(slots, worker.id) > 0
       end)
 
-    Enum.find(eligible, &Config.worker_matches_assignees?(&1, assignees)) || List.first(eligible)
+    preferred = Enum.filter(eligible, &Config.worker_matches_assignees?(&1, assignees))
+    candidates = if preferred != [], do: preferred, else: eligible
+    select_least_loaded_worker(candidates, slots)
+  end
+
+  defp select_least_loaded_worker([], _slots), do: nil
+
+  defp select_least_loaded_worker(candidates, slots) do
+    Enum.min_by(
+      candidates,
+      fn worker ->
+        used = worker.max_concurrent_agents - Map.fetch!(slots, worker.id)
+        {used, worker.max_concurrent_agents}
+      end,
+      fn {used_a, max_a}, {used_b, max_b} -> used_a * max_b <= used_b * max_a end
+    )
   end
 
   defp compute_wip_usage(sorted_issues, owned_threads, owned_by_ref, workers, config) do
