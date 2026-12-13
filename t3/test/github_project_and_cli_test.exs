@@ -1445,11 +1445,63 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     StringIO.close(multi_io)
 
-    assert {:ok, %{actions: [dispatch_10, dispatch_11]}} = multi_plan
+    # Default board has 1 open In Progress issue (#20), leaving 1 of 2 slots for #10 (#11 skipped_capacity)
+    assert {:ok, %{actions: [dispatch_10], summary: %{running: 1, available_slots_before: 1, skipped_capacity: 1}}} =
+             multi_plan
+
     assert dispatch_10.issue_ref == "Acme/PowerAgent#10"
-    assert dispatch_11.issue_ref == "Acme/PowerAgent#11"
     assert String.contains?(hd(dispatch_10.tool_calls).arguments["message"], "Acme/PowerAgent#10")
-    assert String.contains?(hd(dispatch_11.tool_calls).arguments["message"], "Acme/PowerAgent#11")
+
+    # With 3 slots (or multi-worker pool), both #10 and #11 dispatch cleanly
+    multi_worker_wf = Path.join(ctx.dir, "MULTI_WORKER_WORKFLOW.md")
+
+    File.write!(
+      multi_worker_wf,
+      """
+      ---
+      t3:
+        repository: Acme/PowerAgent
+        project_id: PVT_1
+        endpoint: #{ctx.endpoint}
+        workers:
+          - id: ming
+            t3_project_id: proj-ming
+            max_concurrent_agents: 2
+            preferred_assignees: [fuyou-lxm]
+          - id: kang
+            environment_id: env-kang
+            t3_project_id: proj-kang
+            max_concurrent_agents: 2
+            preferred_assignees: [other-teammate]
+        states:
+          dispatch: [Todo]
+          in_progress: [In Progress]
+          resume: [Rework]
+          hold: [In Review, Test]
+          terminal: [Done]
+      ---
+      Execute lead skill for {{ issue.url }} ({{ issue.identifier }})
+      """
+    )
+
+    assert {:ok, %{workers: [%{id: "ming"}, %{id: "kang"}]}} =
+             CLI.evaluate(["--workflow", multi_worker_wf, "doctor"])
+
+    {:ok, mw_io} = StringIO.open(~s({"threads":[],"unavailableWorkers":[]}))
+
+    mw_plan =
+      with_group_leader(mw_io, fn ->
+        CLI.evaluate(["--workflow", multi_worker_wf, "plan", "--threads", "-"])
+      end)
+
+    StringIO.close(mw_io)
+
+    assert {:ok, %{actions: [mw_dispatch_10, mw_dispatch_11]}} = mw_plan
+    assert mw_dispatch_10.issue_ref == "Acme/PowerAgent#10"
+    assert mw_dispatch_10.worker == "ming"
+    assert mw_dispatch_11.issue_ref == "Acme/PowerAgent#11"
+    assert mw_dispatch_11.worker == "kang"
+    assert hd(mw_dispatch_11.tool_calls).arguments["environmentId"] == "env-kang"
 
     filtered_wf = Path.join(ctx.dir, "FILTERED_WORKFLOW.md")
 

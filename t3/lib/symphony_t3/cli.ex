@@ -200,9 +200,10 @@ defmodule SymphonyT3.CLI do
 
   defp execute_command({:plan, threads_path}, config, workflow_path) do
     with {:ok, raw_threads} <- read_threads_json(threads_path),
-         {:ok, threads} <- Plan.parse_threads(raw_threads, config),
+         {:ok, %{threads: threads, unavailable_workers: unavailable_workers}} <-
+           Plan.parse_snapshot(raw_threads, config),
          {:ok, issues} <- GitHubProject.list_issues(config, open_only: false),
-         plan = Plan.compute(issues, threads, config),
+         plan = Plan.compute(issues, threads, config, unavailable_workers: unavailable_workers),
          {:ok, rendered_prompts} <- render_dispatch_prompts(plan.actions, issues) do
       {:ok, Plan.attach_tool_calls(plan, rendered_prompts, config, workflow_path: workflow_path)}
     end

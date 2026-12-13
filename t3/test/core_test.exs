@@ -184,4 +184,109 @@ defmodule SymphonyT3.CoreTest do
 
     assert {:error, {:transport_error, _}} = Core.graphql("notaurl", "tok-123", "query Q", %{})
   end
+
+  test "build_connect_options resolves HTTPS/HTTP proxy, auth headers, NO_PROXY, and SSL_CERT_FILE" do
+    env = fn map -> fn key -> Map.get(map, key) end end
+
+    assert Core.build_connect_options("https://api.github.com/graphql", env.(%{})) == []
+
+    assert Core.build_connect_options(
+             "https://api.github.com/graphql",
+             env.(%{"HTTPS_PROXY" => "http://127.0.0.1:7890", "SSL_CERT_FILE" => " /ca.pem "})
+           ) == [
+             connect_options: [
+               transport_opts: [cacertfile: "/ca.pem"],
+               proxy: {:http, "127.0.0.1", 7890, []}
+             ]
+           ]
+
+    assert Core.build_connect_options(
+             "https://api.github.com/graphql",
+             env.(%{"https_proxy" => "https://user:pass@proxy.local:8443"})
+           ) == [
+             connect_options: [
+               proxy: {:https, "proxy.local", 8443, []},
+               proxy_headers: [{"proxy-authorization", "Basic " <> Base.encode64("user:pass")}]
+             ]
+           ]
+
+    assert Core.build_connect_options(
+             "http://127.0.0.1:4000/graphql",
+             env.(%{"HTTP_PROXY" => "proxy.local:8080"})
+           ) == [
+             connect_options: [proxy: {:http, "proxy.local", 8080, []}]
+           ]
+
+    assert Core.build_connect_options(
+             "https://api.github.com/graphql",
+             env.(%{"HTTPS_PROXY" => "http://127.0.0.1:7890", "NO_PROXY" => "localhost, .github.com"})
+           ) == []
+
+    assert Core.build_connect_options(
+             "https://api.github.com/graphql",
+             env.(%{"HTTPS_PROXY" => "http://127.0.0.1:7890", "no_proxy" => "*"})
+           ) == []
+
+    assert Core.build_connect_options(
+             "https://api.github.com/graphql",
+             env.(%{"HTTPS_PROXY" => "http://127.0.0.1:7890", "NO_PROXY" => "api.github.com"})
+           ) == []
+
+    assert Core.build_connect_options(
+             "https://api.github.com/graphql",
+             env.(%{"HTTPS_PROXY" => "   ", "HTTP_PROXY" => "socks5://127.0.0.1:1080"})
+           ) == []
+  end
+
+  test "graphql retries read-only queries on transient transport errors and never retries mutations" do
+    orig_delay = Application.get_env(:symphony_t3, :graphql_retry_delay_ms)
+
+    on_exit(fn ->
+      if is_nil(orig_delay),
+        do: Application.delete_env(:symphony_t3, :graphql_retry_delay_ms),
+        else: Application.put_env(:symphony_t3, :graphql_retry_delay_ms, orig_delay)
+    end)
+
+    Application.put_env(:symphony_t3, :graphql_retry_delay_ms, 1)
+
+    {:ok, listen_socket} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listen_socket)
+    parent = self()
+
+    {server, ref} =
+      spawn_monitor(fn ->
+        # First connection: drop socket immediately to trigger {:transport_error, "socket closed"}
+        {:ok, sock1} = :gen_tcp.accept(listen_socket)
+        :gen_tcp.close(sock1)
+        send(parent, :dropped_first)
+
+        # Second connection: return valid GraphQL JSON response
+        {:ok, sock2} = :gen_tcp.accept(listen_socket)
+        {:ok, _req} = :gen_tcp.recv(sock2, 0, 2000)
+        body = Jason.encode!(%{"data" => %{"retried" => true}})
+
+        resp =
+          "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n" <>
+            body
+
+        :ok = :gen_tcp.send(sock2, resp)
+        :gen_tcp.close(sock2)
+        :gen_tcp.close(listen_socket)
+      end)
+
+    assert {:ok, %{"retried" => true}} =
+             Core.graphql("http://127.0.0.1:#{port}/graphql", "tok-123", "query Q { ok }", %{})
+
+    assert_receive :dropped_first, 1000
+    assert_receive {:DOWN, ^ref, :process, ^server, :normal}, 1000
+
+    # Mutation must not retry when transport fails; also exercise 0ms retry delay
+    Application.put_env(:symphony_t3, :graphql_retry_delay_ms, 0)
+
+    assert {:error, {:transport_error, _}} =
+             Core.graphql("http://127.0.0.1:1/graphql", "tok-123", "query Q { fail }", %{})
+
+    assert {:error, {:transport_error, _}} =
+             Core.graphql("http://127.0.0.1:1/graphql", "tok-123", "mutation M { update }", %{})
+  end
 end

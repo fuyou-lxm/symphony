@@ -254,6 +254,7 @@ defmodule SymphonyT3.GitHubProject do
          thread_title_prefix: config.thread_title_prefix,
          assignees: config.assignees,
          exclude_labels: config.exclude_labels,
+         workers: config.workers,
          status_field_id: field["id"],
          status_field_name: field["name"],
          options: options,

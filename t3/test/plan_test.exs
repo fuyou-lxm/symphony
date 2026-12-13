@@ -163,7 +163,7 @@ defmodule SymphonyT3.PlanTest do
   end
 
   test "isolated binding_conflict locks its issue, counts capacity, skips mutations, and never blocks healthy issues" do
-    config = build_config(2)
+    config = build_config(3)
 
     conflicted_running = %{
       "threadId" => "t-195-run",
@@ -286,7 +286,7 @@ defmodule SymphonyT3.PlanTest do
     assert [%{action: "dispatch", issue_ref: "Acme/PowerAgent#206", client_request_id: "Acme/PowerAgent#206:re:1"}] =
              Enum.filter(result.actions, &(&1.action == "dispatch"))
 
-    assert result.summary.running == 1
+    assert result.summary.running == 2
     assert result.summary.available_slots_before == 1
     assert result.summary.available_slots_after == 0
     assert result.summary.dispatched == 1
@@ -943,7 +943,7 @@ defmodule SymphonyT3.PlanTest do
   end
 
   test "compute handles release, error report, missing resume thread, resume ordering, and hold/in_progress no-ops" do
-    config = build_config(2)
+    config = build_config(3)
 
     issues = [
       issue(9, "Todo", title: "Queued Todo"),
@@ -989,8 +989,8 @@ defmodule SymphonyT3.PlanTest do
            ]
 
     assert result.summary == %{
-             running: 1,
-             max_concurrent_agents: 2,
+             running: 2,
+             max_concurrent_agents: 3,
              available_slots_before: 1,
              available_slots_after: 0,
              dispatched: 0,
@@ -1496,5 +1496,282 @@ defmodule SymphonyT3.PlanTest do
     assert result.summary.dispatched == 1
     assert result.summary.resumed == 1
     assert result.summary.released == 1
+  end
+
+  test "WIP slot accounting counts idle In Progress issues, releases In Review/Test, and deduplicates running+In Progress" do
+    config = build_config(3)
+
+    issues = [
+      issue(1, "In Progress"),
+      issue(2, "In Progress"),
+      issue(3, "In Review"),
+      issue(4, "Test"),
+      issue(5, "Todo"),
+      issue(6, "Todo")
+    ]
+
+    threads = [
+      %{managed: true, thread_id: "t-1", status: "idle", issue_ref: "Acme/PowerAgent#1"},
+      %{managed: true, thread_id: "t-2", status: "running", issue_ref: "Acme/PowerAgent#2"},
+      %{managed: true, thread_id: "t-3", status: "idle", issue_ref: "Acme/PowerAgent#3"},
+      %{managed: true, thread_id: "t-4", status: "idle", issue_ref: "Acme/PowerAgent#4"}
+    ]
+
+    result = Plan.compute(issues, threads, config)
+
+    assert [%{action: "dispatch", issue_ref: "Acme/PowerAgent#5"}] = result.actions
+    assert result.summary.running == 2
+    assert result.summary.available_slots_before == 1
+    assert result.summary.available_slots_after == 0
+    assert result.summary.skipped_capacity == 1
+  end
+
+  test "multi-worker parse_snapshot, routing, overflow, WIP isolation, offline workers, and remote tool_calls" do
+    multi_config =
+      build_config(5, %{
+        "thread_title_prefix" => "K",
+        "workers" => [
+          %{
+            "id" => "ming",
+            "t3_project_id" => "proj-ming",
+            "max_concurrent_agents" => 2,
+            "preferred_assignees" => ["fuyou-lxm"],
+            "cli_path" => "/Users/ming/.local/bin/symphony-t3",
+            "workflow_path" => "/Users/ming/.config/symphony-t3/poweragent/WORKFLOW.md",
+            "model_selection" => %{"provider" => "antigravity", "model" => "gemini-4-neon"}
+          },
+          %{
+            "id" => "kang",
+            "environment_id" => "env-kang",
+            "t3_project_id" => "proj-kang",
+            "max_concurrent_agents" => 2,
+            "preferred_assignees" => ["roadray1999"],
+            "cli_path" => "/Users/kang/.local/bin/symphony-t3",
+            "workflow_path" => "/Users/kang/.config/symphony-t3/poweragent/WORKFLOW.md",
+            "model_selection" => %{"provider" => "codex", "model" => "gpt-6.2-sol"}
+          }
+        ]
+      })
+
+    snapshot_json = %{
+      "currentThreadId" => "t-orch",
+      "unavailableWorkers" => [],
+      "threads" => [
+        %{
+          "threadId" => "t-orch",
+          "status" => "running",
+          "managed" => false
+        },
+        %{
+          "threadId" => "t-ming-wip",
+          "worker" => "ming",
+          "status" => "completed",
+          "title" => "K-1 · Ming idle WIP",
+          "managed" => true,
+          "issue_ref" => "Acme/PowerAgent#1",
+          "issues" => [native_binding("Acme/PowerAgent", 1)]
+        },
+        %{
+          "threadId" => "t-kang-rework",
+          "environmentId" => "env-kang",
+          "status" => "completed",
+          "title" => "K-2 · Kang rework",
+          "managed" => true,
+          "issue_ref" => "Acme/PowerAgent#2",
+          "updatedAt" => "2026-12-09T09:00:00Z"
+        },
+        %{
+          "threadId" => "t-kang-rename",
+          "worker" => "kang",
+          "status" => "completed",
+          "title" => "[Acme/PowerAgent#3]",
+          "managed" => true,
+          "issue_ref" => "Acme/PowerAgent#3"
+        },
+        %{
+          "threadId" => "t-kang-done",
+          "worker" => "kang",
+          "status" => "completed",
+          "title" => "K-4 · Kang done",
+          "managed" => true,
+          "issue_ref" => "Acme/PowerAgent#4"
+        }
+      ]
+    }
+
+    assert {:ok, %{threads: threads, unavailable_workers: []}} = Plan.parse_snapshot(snapshot_json, multi_config)
+
+    issues = [
+      issue(1, "In Progress", assignees: ["fuyou-lxm"]),
+      issue(2, "Rework", assignees: ["roadray1999"], status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(3, "In Review", assignees: ["roadray1999"], title: "Remote rename"),
+      issue(4, "Done", assignees: ["roadray1999"]),
+      # Preferred kang (1 slot left after kang rework)
+      issue(5, "Todo", assignees: ["roadray1999"], title: "Road task 1"),
+      # Preferred kang, but kang is now full -> overflows to ming (1 slot left after ming WIP #1)
+      issue(6, "Todo", assignees: ["roadray1999"], title: "Road task 2 overflow"),
+      # Both full -> skipped_capacity
+      issue(7, "Todo", assignees: [], title: "Unassigned queued")
+    ]
+
+    result = Plan.compute(issues, threads, multi_config)
+
+    assert Enum.map(result.actions, &{&1.action, &1.issue_ref, &1.worker}) == [
+             {"repair", "Acme/PowerAgent#3", "kang"},
+             {"release", "Acme/PowerAgent#4", "kang"},
+             {"resume", "Acme/PowerAgent#2", "kang"},
+             {"dispatch", "Acme/PowerAgent#5", "kang"},
+             {"dispatch", "Acme/PowerAgent#6", "ming"}
+           ]
+
+    assert result.summary.running == 1
+    assert result.summary.max_concurrent_agents == 4
+    assert result.summary.available_slots_before == 3
+    assert result.summary.available_slots_after == 0
+    assert result.summary.skipped_capacity == 1
+
+    assert result.summary.workers == [
+             %{
+               id: "ming",
+               available: true,
+               used: 1,
+               max_concurrent_agents: 2,
+               available_slots_before: 1,
+               available_slots_after: 0
+             },
+             %{
+               id: "kang",
+               available: true,
+               used: 0,
+               max_concurrent_agents: 2,
+               available_slots_before: 2,
+               available_slots_after: 0
+             }
+           ]
+
+    prompts = %{
+      "Acme/PowerAgent#5" => "Prompt for #5",
+      "Acme/PowerAgent#6" => "Prompt for #6"
+    }
+
+    with_tools = Plan.attach_tool_calls(result, prompts, multi_config, workflow_path: "/fallback/WORKFLOW.md")
+
+    [repair_3, release_4, resume_2, dispatch_5, dispatch_6] = with_tools.actions
+
+    assert [%{tool: "t3_thread_update", arguments: %{"environmentId" => "env-kang", "threadId" => "t-kang-rename"}}] =
+             repair_3.tool_calls
+
+    assert [%{tool: "t3_thread_organize", arguments: %{"environmentId" => "env-kang", "action" => "archive"}}] =
+             release_4.tool_calls
+
+    assert [%{tool: "t3_thread_send", arguments: resume_args}] = resume_2.tool_calls
+    assert resume_args["environmentId"] == "env-kang"
+
+    assert String.contains?(
+             resume_args["message"],
+             ~s(/Users/kang/.local/bin/symphony-t3 --workflow "/Users/kang/.config/symphony-t3/poweragent/WORKFLOW.md")
+           )
+
+    # Remote dispatch omits cross-machine link_issue and instructs remote Run to call local link_issue
+    assert [%{tool: "t3_thread_launch", arguments: kang_launch}, %{tool: "t3_thread_update", arguments: kang_rename}] =
+             dispatch_5.tool_calls
+
+    assert kang_launch["environmentId"] == "env-kang"
+    assert kang_launch["projectId"] == "proj-kang"
+    assert kang_launch["modelSelection"] == %{"provider" => "codex", "model" => "gpt-6.2-sol"}
+
+    assert String.contains?(
+             kang_launch["message"],
+             ~s[call local `link_issue(url: "https://github.com/Acme/PowerAgent/issues/5")`]
+           )
+
+    assert String.contains?(kang_launch["message"], "/Users/kang/.local/bin/symphony-t3")
+    assert kang_rename["environmentId"] == "env-kang"
+
+    # Local dispatch keeps all 3 tool calls without environmentId
+    assert [
+             %{tool: "t3_thread_launch", arguments: ming_launch},
+             %{tool: "link_issue"},
+             %{tool: "t3_thread_update", arguments: ming_rename}
+           ] =
+             dispatch_6.tool_calls
+
+    refute Map.has_key?(ming_launch, "environmentId")
+    assert ming_launch["projectId"] == "proj-ming"
+    refute Map.has_key?(ming_rename, "environmentId")
+
+    # Offline kang: no repair/release/resume/dispatch on kang; ming still handles its own capacity
+    offline_result = Plan.compute(issues, threads, multi_config, unavailable_workers: ["kang"])
+
+    assert Enum.map(offline_result.actions, &{&1.action, &1.issue_ref, &1.worker}) == [
+             {"dispatch", "Acme/PowerAgent#5", "ming"}
+           ]
+
+    assert [
+             %{id: "ming", available: true},
+             %{id: "kang", available: false, available_slots_before: 0, available_slots_after: 0}
+           ] =
+             offline_result.summary.workers
+
+    # Remote worker without cli_path/workflow_path uses default preamble cleanly
+    minimal_remote_cfg =
+      build_config(2, %{
+        "workers" => [
+          %{
+            "id" => "kang",
+            "environment_id" => "env-kang",
+            "t3_project_id" => "proj-kang",
+            "max_concurrent_agents" => 1
+          }
+        ]
+      })
+
+    minimal_plan = Plan.compute([issue(9, "Todo")], [], minimal_remote_cfg)
+    minimal_tools = Plan.attach_tool_calls(minimal_plan, %{"Acme/PowerAgent#9" => "Body"}, minimal_remote_cfg)
+    [%{tool_calls: [%{arguments: %{"message" => minimal_msg}} | _]}] = minimal_tools.actions
+    refute String.contains?(minimal_msg, "Use this machine's Symphony CLI")
+
+    # parse_snapshot validation errors for multi-worker & unavailable_workers
+    assert {:ok, %{unavailable_workers: ["kang"]}} =
+             Plan.parse_snapshot(%{"threads" => [], "unavailable_workers" => ["kang", "kang"]}, multi_config)
+
+    assert {:ok, %{unavailable_workers: []}} =
+             Plan.parse_snapshot(%{"threads" => [], "unavailable_workers" => nil}, multi_config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot(
+               %{"threads" => [], "unavailable_workers" => [], "unavailableWorkers" => []},
+               multi_config
+             )
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot(%{"threads" => [], "unavailableWorkers" => "kang"}, multi_config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot(%{"threads" => [], "unavailableWorkers" => ["ghost"]}, multi_config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot([%{"threadId" => "t-1", "status" => "idle", "worker" => 123}], multi_config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot([%{"threadId" => "t-1", "status" => "idle", "worker" => ""}], multi_config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot([%{"threadId" => "t-1", "status" => "idle", "worker" => "ghost"}], multi_config)
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot(
+               [%{"threadId" => "t-1", "status" => "idle", "worker" => "kang", "environmentId" => "wrong"}],
+               multi_config
+             )
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot(
+               [%{"threadId" => "t-1", "status" => "idle", "environmentId" => "unknown-env"}],
+               multi_config
+             )
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_snapshot([%{"threadId" => "t-1", "status" => "idle"}], minimal_remote_cfg)
   end
 end

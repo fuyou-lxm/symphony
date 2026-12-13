@@ -80,6 +80,24 @@ if command -v mise >/dev/null 2>&1; then
 set -euo pipefail
 export MISE_TRUSTED_CONFIG_PATHS="${T3_DIR}\${MISE_TRUSTED_CONFIG_PATHS:+:\$MISE_TRUSTED_CONFIG_PATHS}"
 export PATH="/opt/homebrew/bin:/usr/local/bin:\${HOME}/.local/bin:\${PATH}"
+if [[ -z "\${HTTPS_PROXY:-}" && -z "\${https_proxy:-}" ]] && command -v scutil >/dev/null 2>&1; then
+  SCUTIL_PROXY="\$(scutil --proxy 2>/dev/null || true)"
+  MAC_PROXY="\$(printf '%s\n' "\${SCUTIL_PROXY}" | awk '
+    /HTTPSEnable : 1/ { https_on=1 }
+    /HTTPSProxy :/ { https_host=\$3 }
+    /HTTPSPort :/ { https_port=\$3 }
+    /HTTPEnable : 1/ { http_on=1 }
+    /HTTPProxy :/ { http_host=\$3 }
+    /HTTPPort :/ { http_port=\$3 }
+    END {
+      if (https_on && https_host != "" && https_port != "") print "http://" https_host ":" https_port;
+      else if (http_on && http_host != "" && http_port != "") print "http://" http_host ":" http_port;
+    }
+  ')"
+  if [[ -n "\${MAC_PROXY}" ]]; then
+    export HTTPS_PROXY="\${MAC_PROXY}"
+  fi
+fi
 if [[ -z "\${GITHUB_TOKEN:-}" && -z "\${GH_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
   GH_TOKEN_VALUE="\$(gh auth token 2>/dev/null || true)"
   if [[ -n "\${GH_TOKEN_VALUE}" ]]; then
@@ -93,6 +111,24 @@ else
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:\${HOME}/.local/bin:\${PATH}"
+if [[ -z "\${HTTPS_PROXY:-}" && -z "\${https_proxy:-}" ]] && command -v scutil >/dev/null 2>&1; then
+  SCUTIL_PROXY="\$(scutil --proxy 2>/dev/null || true)"
+  MAC_PROXY="\$(printf '%s\n' "\${SCUTIL_PROXY}" | awk '
+    /HTTPSEnable : 1/ { https_on=1 }
+    /HTTPSProxy :/ { https_host=\$3 }
+    /HTTPSPort :/ { https_port=\$3 }
+    /HTTPEnable : 1/ { http_on=1 }
+    /HTTPProxy :/ { http_host=\$3 }
+    /HTTPPort :/ { http_port=\$3 }
+    END {
+      if (https_on && https_host != "" && https_port != "") print "http://" https_host ":" https_port;
+      else if (http_on && http_host != "" && http_port != "") print "http://" http_host ":" http_port;
+    }
+  ')"
+  if [[ -n "\${MAC_PROXY}" ]]; then
+    export HTTPS_PROXY="\${MAC_PROXY}"
+  fi
+fi
 if [[ -z "\${GITHUB_TOKEN:-}" && -z "\${GH_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
   GH_TOKEN_VALUE="\$(gh auth token 2>/dev/null || true)"
   if [[ -n "\${GH_TOKEN_VALUE}" ]]; then

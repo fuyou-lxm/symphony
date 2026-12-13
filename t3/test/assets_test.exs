@@ -34,6 +34,9 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(skill_body, "do not skip candidates with empty `issues`")
     assert String.contains?(skill_body, ~s(`group.name == "Symphony"`))
     assert String.contains?(skill_body, "zero or multiple configured-repository issues")
+    assert String.contains?(skill_body, "t3.workers")
+    assert String.contains?(skill_body, "unavailableWorkers")
+    assert String.contains?(skill_body, "t3_environment_links")
 
     issue_skill_path = Path.expand("../priv/agent/skills/symphony-issue/SKILL.md", __DIR__)
     assert {:ok, %{config: issue_meta, prompt_template: issue_body}} = Core.load_workflow(issue_skill_path)

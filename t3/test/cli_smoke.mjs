@@ -826,6 +826,91 @@ Broken {{ missing_var }}
   ]);
   assert.equal(mismatch.code, 1);
   assert.equal(mismatch.body.error.code, 'readback_mismatch');
+
+  // Multi-worker pool smoke test (ming 5 + kang 2 with preference + overflow + remote environmentId)
+  skipMutationPersist = false;
+  const multiWorkerPath = join(dir, 'MULTI_WORKER_WORKFLOW.md');
+  await writeFile(
+    multiWorkerPath,
+    `---
+t3:
+  repository: Acme/PowerAgent
+  project_id: ${PROJECT_ID}
+  thread_title_prefix: K
+  endpoint: ${endpoint}
+  base_ref: origin/master
+  workers:
+    - id: ming
+      t3_project_id: proj-ming
+      max_concurrent_agents: 2
+      preferred_assignees: [fuyou-lxm]
+      model_selection:
+        provider: antigravity
+        model: gemini-4-neon
+    - id: kang
+      environment_id: env-kang-smoke
+      t3_project_id: proj-kang
+      max_concurrent_agents: 2
+      preferred_assignees: [roadray1999]
+      cli_path: /Users/kang/.local/bin/symphony-t3
+      workflow_path: /Users/kang/.config/symphony-t3/poweragent/WORKFLOW.md
+      model_selection:
+        provider: codex
+        model: gpt-6.2-sol
+  states:
+    dispatch: [Todo]
+    in_progress: [In Progress]
+    resume: [Rework]
+    hold: [In Review, Test]
+    terminal: [Done]
+---
+Work on {{ issue.identifier }}
+`
+  );
+
+  issuesState.set(20, {
+    id: 'I_20',
+    number: 20,
+    title: 'Kang preferred task',
+    body: 'For kang',
+    issueState: 'OPEN',
+    status: 'Todo',
+    statusUpdatedAt: '2026-12-09T09:00:00Z',
+    itemId: 'PVTI_20',
+    assignees: ['roadray1999'],
+  });
+
+  const mwPlan = await runCli(
+    ['--workflow', multiWorkerPath, 'plan', '--threads', '-'],
+    JSON.stringify({
+      currentThreadId: 't-orch',
+      unavailableWorkers: [],
+      threads: [
+        {
+          threadId: 't-1-ming',
+          worker: 'ming',
+          managed: true,
+          status: 'completed',
+          title: 'K-1 · Idle In Progress',
+          issue_ref: 'Acme/PowerAgent#1',
+          issues: [{ scope: 'Acme/PowerAgent', key: '1' }],
+        },
+      ],
+    })
+  );
+  assert.equal(mwPlan.code, 0);
+  const dispatch20 = mwPlan.body.data.actions.find(
+    (a) => a.action === 'dispatch' && a.issue_ref === 'Acme/PowerAgent#20'
+  );
+  assert.equal(dispatch20.worker, 'kang');
+  assert.equal(dispatch20.tool_calls.length, 2);
+  assert.equal(dispatch20.tool_calls[0].arguments.environmentId, 'env-kang-smoke');
+  assert.equal(dispatch20.tool_calls[0].arguments.projectId, 'proj-kang');
+  assert.equal(dispatch20.tool_calls[1].tool, 't3_thread_update');
+  assert.equal(dispatch20.tool_calls[1].arguments.environmentId, 'env-kang-smoke');
+  assert.equal(mwPlan.body.data.summary.workers[0].id, 'ming');
+  assert.equal(mwPlan.body.data.summary.workers[0].used, 1);
+  assert.equal(mwPlan.body.data.summary.workers[1].id, 'kang');
 } finally {
   server.close();
   await rm(dir, { recursive: true, force: true });
