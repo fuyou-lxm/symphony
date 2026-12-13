@@ -813,6 +813,20 @@ Broken {{ missing_var }}
   assert.equal(idempotentEnroll.body.data.status, 'Test');
   assert.equal(idempotentEnroll.body.data.enrolled, false);
 
+  const blockedTerminal = await runCli([
+    '--workflow',
+    workflowPath,
+    'issue',
+    'status',
+    'Acme/PowerAgent#1',
+    '--from',
+    'Test',
+    '--to',
+    'Done',
+  ]);
+  assert.equal(blockedTerminal.code, 5);
+  assert.equal(blockedTerminal.body.error.code, 'transition_not_allowed');
+
   skipMutationPersist = true;
   const mismatch = await runCli([
     '--workflow',

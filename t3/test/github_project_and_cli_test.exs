@@ -904,7 +904,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
                "Todo"
              ])
 
-    assert {:error, :transition_not_allowed, _, _} =
+    assert {:error, :transition_not_allowed, _, %{from: "In Progress", to: "Nonexistent"}} =
              CLI.evaluate([
                "--workflow",
                ctx.workflow_path,
@@ -915,6 +915,19 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
                "In Progress",
                "--to",
                "Nonexistent"
+             ])
+
+    assert {:error, :transition_not_allowed, _, %{from: "Test", to: "Done", role: :terminal}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "status",
+               "Acme/PowerAgent#10",
+               "--from",
+               "Test",
+               "--to",
+               "Done"
              ])
 
     Agent.update(ctx.agent, &%{&1 | skip_mutation_apply: true})

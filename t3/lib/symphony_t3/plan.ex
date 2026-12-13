@@ -1310,7 +1310,7 @@ defmodule SymphonyT3.Plan do
 
   defp build_resume_message(action, config, workflow_path, worker) do
     in_progress_state = List.first(config.states.in_progress)
-    next_state = List.first(config.states.hold) || List.first(config.states.terminal)
+    next_state = List.first(config.states.hold)
     cli_prefix = worker_cli_prefix(worker, workflow_path)
 
     step_three =

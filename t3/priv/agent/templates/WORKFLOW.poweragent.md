@@ -28,6 +28,7 @@ t3:
     hold:
       - In Review
       - Test
+      - Blocked
     terminal:
       - Done
 ---
@@ -48,8 +49,8 @@ CONTEXT
 - Local PowerAgent profile: do NOT configure `dispatcher` in PowerAgent's `machine-profile.md` when Symphony T3 drives scheduling; rely on PowerAgent's no-local-Dispatcher fallback.
 - State ownership split:
   - `Backlog -> Todo`: Human on Project board.
-  - `Todo / Rework -> In Progress` and `In Progress -> In Review`: Run (Lead) via `symphony-t3 issue status`.
-  - `In Review -> Test` (after merge verification) and `Test -> Done` / issue close: Lead (following PowerAgent's no-local-Dispatcher fallback when `dispatcher` is not configured in `machine-profile.md`) or Human, via `symphony-t3 issue status` or Project board.
+  - `Todo / Rework -> In Progress`, `In Progress -> In Review`, `In Progress -> Blocked` (when blocked on an unmerged prerequisite, missing external environment/access, or human decision), and `In Review -> Test` (after human approval and merge verification): Run (Lead) via `symphony-t3 issue status`. Automated transitions stop at `Test`.
+  - `Blocked -> Rework`, `Test -> Done`, and closing the GitHub Issue: Human only (`Test` stays in `hold` waiting for human testing; once the Human moves the issue to `Done` or closes it, Symphony archives this thread).
 
 ### Issue Description
 
@@ -67,18 +68,19 @@ CONTEXT
    ```bash
    /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue status "{{ issue.identifier }}" --from "In Progress" --to "In Review"
    ```
-4. After human approval and merge verification (following PowerAgent's no-local-Dispatcher fallback when `dispatcher` is not configured in `machine-profile.md`), advance `In Review -> Test` and, once post-merge verification passes, `Test -> Done` via `symphony-t3 issue status` (or hand off to the Human when manual testing is required).
+4. After human approval and merge verification (following PowerAgent's no-local-Dispatcher fallback when `dispatcher` is not configured in `machine-profile.md`), advance `In Review -> Test` via `symphony-t3 issue status`, update the Workpad with test handoff details, and stop. Automated status transitions stop at `Test`; do NOT advance `Test -> Done` or close the GitHub Issue.
 
 DONE WHEN
 - `{{ issue.identifier }}` was claimed into `In Progress` via `symphony-t3 issue status` before editing code.
 - Implementation, automated verification, and pull request checks required by `.agents/skills/lead/SKILL.md` pass.
-- Project `Status` is transitioned to `In Review` via `symphony-t3 issue status` (and only advanced to `Test` or `Done` after merge verification and post-merge test gates or explicit human direction in T3).
+- Project `Status` is transitioned to `In Review` via `symphony-t3 issue status` (and after human approval and merge verification, advanced to `Test` with test handoff in Workpad; automated transitions stop at `Test`).
 
 DO NOT
 - Do NOT run `gh project item-edit` or mutate GitHub Project V2 fields directly; always use `symphony-t3 issue status`.
 - Do NOT configure `dispatcher` in PowerAgent's `machine-profile.md`.
 - Do NOT use GitHub Issue comments for approvals or review feedback; keep human-in-the-loop interaction in T3.
-- Do NOT edit code if `symphony-t3 issue status` exits with code `3` or `5`, and do NOT move an issue directly to `Done` without merge/test verification or explicit human authorization in T3.
+- Do NOT edit code if `symphony-t3 issue status` exits with code `3` or `5`.
+- Do NOT transition any issue to `Done` (`Test -> Done` is blocked by `symphony-t3 issue status` and reserved for the Human) and do NOT close GitHub Issues.
 
 RETURN
 Concise status handoff in T3 including:

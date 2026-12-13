@@ -712,8 +712,14 @@ defmodule SymphonyT3.GitHubProject do
 
   defp validate_transition_states(config, from, to) do
     with {:ok, {_from_role, canonical_from}} <- Config.state_role(config, from),
-         {:ok, {_to_role, canonical_to}} <- Config.state_role(config, to) do
-      {:ok, canonical_from, canonical_to}
+         {:ok, {to_role, canonical_to}} <- Config.state_role(config, to) do
+      if to_role == :terminal do
+        {:error, :transition_not_allowed,
+         "Transition #{inspect(from)} -> #{inspect(to)} into terminal state #{inspect(canonical_to)} is human-only",
+         %{from: from, to: to, role: :terminal}}
+      else
+        {:ok, canonical_from, canonical_to}
+      end
     else
       :error ->
         {:error, :transition_not_allowed, "Transition #{inspect(from)} -> #{inspect(to)} uses an unconfigured state",

@@ -123,7 +123,7 @@ defmodule SymphonyT3.AssetsTest do
     assert config.states.dispatch == ["Todo"]
     assert config.states.in_progress == ["In Progress"]
     assert config.states.resume == ["Rework"]
-    assert config.states.hold == ["In Review", "Test"]
+    assert config.states.hold == ["In Review", "Test", "Blocked"]
     assert config.states.terminal == ["Done"]
 
     issue = %{
@@ -153,6 +153,8 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(rendered, "https://github.com/fuyou-lxm/PowerAgent/issues/9")
     assert String.contains?(rendered, "Backlog -> Todo")
     assert String.contains?(rendered, "In Review -> Test")
+    assert String.contains?(rendered, "Automated transitions stop at `Test`")
+    assert String.contains?(rendered, "Do NOT transition any issue to `Done`")
     assert String.contains?(rendered, "Test -> Done")
     assert String.contains?(rendered, "gh project item-edit")
     assert String.contains?(rendered, "machine-profile.md")

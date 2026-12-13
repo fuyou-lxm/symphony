@@ -1320,10 +1320,9 @@ defmodule SymphonyT3.PlanTest do
              ~s(symphony-t3 issue status "Acme/PowerAgent#3" --from "Rework" --to "Working")
            )
 
-    assert String.contains?(
-             res_args["message"],
-             ~s(symphony-t3 issue status "Acme/PowerAgent#3" --from "Working" --to "Done")
-           )
+    # Terminal states (Done) are human-only: never instruct transitioning to Done when hold is empty
+    assert String.contains?(res_args["message"], "3. Once verification passes, report completion in T3.")
+    refute String.contains?(res_args["message"], ~s(--to "Done"))
 
     no_next_state_cfg =
       build_config(2, %{

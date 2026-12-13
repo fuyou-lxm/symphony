@@ -163,7 +163,7 @@ symphony-t3 [--workflow PATH] issue status <owner/repo#number> --from <S> --to <
 | `2` | `usage`、`invalid_config`、`invalid_threads` |
 | `3` | `state_conflict` |
 | `4` | `not_found` |
-| `5` | `transition_not_allowed`、`issue_closed` |
+| `5` | `transition_not_allowed`（含禁止自动流转到 `states.terminal` 如 `Done`）、`issue_closed` |
 | `6` | `ambiguous_binding` |
 
 ## Agent 资产与脚本

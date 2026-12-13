@@ -65,7 +65,7 @@ CONTEXT
 {% endif %}- State ownership split:
   - `Backlog -> Todo`: Human on Project board.
   - `Todo / Rework -> In Progress` and `In Progress -> In Review`: Run via `symphony-t3 issue status`.
-  - `In Review -> Done` / issue close: Human (or Run only after merge and post-merge verification).
+  - `In Review -> Done` / `Test -> Done` / issue close: Human only (automated transitions stop at `states.hold`; Symphony archives the thread once the Human moves the issue to `Done` or closes it).
 
 ### Issue Description
 
@@ -92,7 +92,7 @@ DONE WHEN
 DO NOT
 - Do NOT run `gh project item-edit` or mutate GitHub Project V2 fields directly; always use `symphony-t3 issue status`.
 - Do NOT edit code if `symphony-t3 issue status` exits with code `3` or `5`.
-- Do NOT move an issue directly to `Done` without merge verification or explicit human approval.
+- Do NOT transition any issue to `Done` (`symphony-t3 issue status` blocks transitions into `states.terminal`) and do NOT close GitHub Issues.
 
 RETURN
 Concise status handoff in T3 including:
