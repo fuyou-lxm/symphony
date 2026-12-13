@@ -106,6 +106,10 @@ EOF
   ```
 - In `补单` mode, if a pull request exists, verify that it references the new issue number.
 - Call `link_issue(url: data.url)`. If you work outside the target project, pass `projectId` to `link_issue`.
+- **Prerequisite dependencies (`blockedBy`)**: In `提单` mode, if the new issue cannot start until one or more existing GitHub Issues are closed, record native GitHub issue dependencies using `addBlockedBy` so `symphony-t3 plan` holds `Todo` dispatch automatically until all blockers close:
+  ```bash
+  gh api graphql -f query='mutation($issueId: ID!, $blockingIssueId: ID!) { addBlockedBy(input: {issueId: $issueId, blockingIssueId: $blockingIssueId}) { issue { number } } }' -f issueId="<new-issue-node-id>" -f blockingIssueId="<prerequisite-issue-node-id>"
+  ```
 
 ## Hand thread to Symphony management (only when user asks for 托管)
 

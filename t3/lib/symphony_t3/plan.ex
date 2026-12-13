@@ -1151,7 +1151,15 @@ defmodule SymphonyT3.Plan do
 
   defp dispatchable?(issue, attached, config) do
     attached == [] and open_matching_role?(issue, config, :dispatch) and
-      not issue_excluded_by_labels?(issue, config)
+      not issue_excluded_by_labels?(issue, config) and
+      not issue_blocked_by_open?(issue)
+  end
+
+  defp issue_blocked_by_open?(issue) do
+    issue
+    |> Map.get(:blocked_by, [])
+    |> List.wrap()
+    |> Enum.any?(&(is_map(&1) and Map.get(&1, :state) != "CLOSED"))
   end
 
   defp issue_excluded_by_labels?(issue, config) do

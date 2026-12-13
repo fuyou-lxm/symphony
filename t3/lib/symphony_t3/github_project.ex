@@ -90,6 +90,18 @@ defmodule SymphonyT3.GitHubProject do
                     name
                   }
                 }
+                blockedBy(first: 20) {
+                  pageInfo {
+                    hasNextPage
+                  }
+                  nodes {
+                    number
+                    state
+                    repository {
+                      nameWithOwner
+                    }
+                  }
+                }
               }
             }
           }
@@ -126,6 +138,18 @@ defmodule SymphonyT3.GitHubProject do
           }
           nodes {
             name
+          }
+        }
+        blockedBy(first: 20) {
+          pageInfo {
+            hasNextPage
+          }
+          nodes {
+            number
+            state
+            repository {
+              nameWithOwner
+            }
           }
         }
         projectItems(first: 100, after: $after) {
@@ -323,7 +347,7 @@ defmodule SymphonyT3.GitHubProject do
          {:ok, field} <- resolve_status_field(config, token),
          {:ok, option} <- select_field_option(field, raw_status),
          {:ok, {issue_node, project_items}} <- fetch_issue_with_items(config, token, parsed, field["name"], nil, []),
-         :ok <- check_labels_complete(issue_node),
+         :ok <- check_issue_connections_complete(issue_node),
          :ok <- ensure_issue_open(%{ref: parsed.ref, issue_state: issue_node["state"]}) do
       apply_or_skip_enrollment(config, token, parsed, field, option, issue_node, project_items)
     end
@@ -337,7 +361,7 @@ defmodule SymphonyT3.GitHubProject do
 
   defp fetch_single_project_issue(config, token, parsed, field) do
     with {:ok, {issue_node, project_items}} <- fetch_issue_with_items(config, token, parsed, field["name"], nil, []),
-         :ok <- check_labels_complete(issue_node) do
+         :ok <- check_issue_connections_complete(issue_node) do
       match_single_project_item(config, issue_node, project_items, field)
     end
   end
@@ -518,7 +542,7 @@ defmodule SymphonyT3.GitHubProject do
     content = Map.get(item, "content")
 
     if repo_issue?(content, config) do
-      with :ok <- check_labels_complete(content) do
+      with :ok <- check_issue_connections_complete(content) do
         {:ok, build_normalized_issue(config, content, item, field)}
       end
     else
@@ -533,11 +557,16 @@ defmodule SymphonyT3.GitHubProject do
 
   defp repo_issue?(_, _config), do: false
 
-  defp check_labels_complete(issue_node) do
-    if get_in(issue_node, ["labels", "pageInfo", "hasNextPage"]) == true do
-      {:error, :tracker_error, "Issue labels exceeded single-page GraphQL limit", %{number: issue_node["number"]}}
-    else
-      :ok
+  defp check_issue_connections_complete(issue_node) do
+    cond do
+      get_in(issue_node, ["labels", "pageInfo", "hasNextPage"]) == true ->
+        {:error, :tracker_error, "Issue labels exceeded single-page GraphQL limit", %{number: issue_node["number"]}}
+
+      get_in(issue_node, ["blockedBy", "pageInfo", "hasNextPage"]) == true ->
+        {:error, :tracker_error, "Issue blockedBy exceeded single-page GraphQL limit", %{number: issue_node["number"]}}
+
+      true ->
+        :ok
     end
   end
 
@@ -567,11 +596,26 @@ defmodule SymphonyT3.GitHubProject do
       state_reason: issue_node["stateReason"],
       assignees: extract_assignees(issue_node),
       labels: labels,
+      blocked_by: extract_blocked_by(issue_node),
       project_item_id: project_item["id"],
       created_at: issue_node["createdAt"],
       updated_at: issue_node["updatedAt"]
     }
   end
+
+  defp extract_blocked_by(issue_node) do
+    issue_node
+    |> get_in(["blockedBy", "nodes"])
+    |> List.wrap()
+    |> Enum.flat_map(&normalize_blocker/1)
+  end
+
+  defp normalize_blocker(%{"number" => number, "state" => state, "repository" => %{"nameWithOwner" => repo}})
+       when is_integer(number) and is_binary(state) and is_binary(repo) do
+    [%{ref: "#{repo}##{number}", number: number, state: state}]
+  end
+
+  defp normalize_blocker(_), do: []
 
   defp extract_assignees(issue_node) do
     issue_node

@@ -37,6 +37,7 @@ defmodule SymphonyT3.PlanTest do
       state_reason: nil,
       assignees: Keyword.get(opts, :assignees, []),
       labels: Keyword.get(opts, :labels, []),
+      blocked_by: Keyword.get(opts, :blocked_by, []),
       project_item_id: "PVTI_#{number}",
       created_at: "2026-12-09T00:00:00Z",
       updated_at: Keyword.get(opts, :updated_at, "2026-12-09T01:00:00Z")
@@ -1841,5 +1842,55 @@ defmodule SymphonyT3.PlanTest do
              {"Acme/PowerAgent#20", "kang"},
              {"Acme/PowerAgent#21", "ming"}
            ]
+  end
+
+  test "compute skips Todo with OPEN blocked_by dependencies, dispatches once CLOSED, and releases WIP on Blocked hold state" do
+    config =
+      build_config(2, %{
+        "states" => %{
+          "dispatch" => ["Todo"],
+          "in_progress" => ["In Progress"],
+          "resume" => ["Rework"],
+          "hold" => ["In Review", "Test", "Blocked"],
+          "terminal" => ["Done"]
+        }
+      })
+
+    issues = [
+      # Blocked hold state with idle thread -> releases slot (0 WIP)
+      issue(1, "Blocked"),
+      # Dispatch-state issue with an OPEN prerequisite -> held back (not dispatched, not skipped_capacity)
+      issue(2, "Todo", blocked_by: [%{ref: "Acme/PowerAgent#1", number: 1, state: "OPEN"}]),
+      # Dispatch-state issue whose prerequisites are all CLOSED -> dispatches normally
+      issue(3, "Todo", blocked_by: [%{ref: "Acme/PowerAgent#99", number: 99, state: "CLOSED"}]),
+      # Rework still resumes even if blocked_by has an OPEN entry (explicit human action)
+      issue(4, "Rework",
+        status_updated_at: "2026-12-09T10:00:00Z",
+        blocked_by: [%{ref: "Acme/PowerAgent#1", number: 1, state: "OPEN"}]
+      )
+    ]
+
+    threads = [
+      %{managed: true, thread_id: "t-1", status: "idle", issue_ref: "Acme/PowerAgent#1"},
+      %{
+        managed: true,
+        thread_id: "t-4",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent#4",
+        updated_at: ~U[2026-12-09 09:00:00Z]
+      }
+    ]
+
+    result = Plan.compute(issues, threads, config)
+
+    assert Enum.map(result.actions, &{&1.action, &1.issue_ref}) == [
+             {"resume", "Acme/PowerAgent#4"},
+             {"dispatch", "Acme/PowerAgent#3"}
+           ]
+
+    assert result.summary.running == 0
+    assert result.summary.available_slots_before == 2
+    assert result.summary.available_slots_after == 0
+    assert result.summary.skipped_capacity == 0
   end
 end

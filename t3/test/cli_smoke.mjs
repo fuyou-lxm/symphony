@@ -69,6 +69,7 @@ function toIssueNode(entry, repo = 'Acme/PowerAgent') {
     repository: { nameWithOwner: repo },
     assignees: { nodes: (entry.assignees ?? []).map((login) => ({ login })) },
     labels: { pageInfo: { hasNextPage: false }, nodes: [{ name: 'v3' }] },
+    blockedBy: { pageInfo: { hasNextPage: false }, nodes: entry.blockedBy ?? [] },
   };
 }
 
@@ -877,6 +878,18 @@ Work on {{ issue.identifier }}
     itemId: 'PVTI_20',
     assignees: ['roadray1999'],
   });
+  issuesState.set(21, {
+    id: 'I_21',
+    number: 21,
+    title: 'Blocked by open prerequisite',
+    body: 'Wait for #20',
+    issueState: 'OPEN',
+    status: 'Todo',
+    statusUpdatedAt: '2026-12-09T09:05:00Z',
+    itemId: 'PVTI_21',
+    assignees: ['fuyou-lxm'],
+    blockedBy: [{ number: 20, state: 'OPEN', repository: { nameWithOwner: 'Acme/PowerAgent' } }],
+  });
 
   const mwPlan = await runCli(
     ['--workflow', multiWorkerPath, 'plan', '--threads', '-'],
@@ -909,6 +922,11 @@ Work on {{ issue.identifier }}
   assert.equal(mwPlan.body.data.summary.workers[0].id, 'ming');
   assert.equal(mwPlan.body.data.summary.workers[0].used, 1);
   assert.equal(mwPlan.body.data.summary.workers[1].id, 'kang');
+  assert.equal(
+    mwPlan.body.data.actions.some((a) => a.issue_ref === 'Acme/PowerAgent#21'),
+    false,
+    'Blocked Todo issue #21 must not be dispatched while blocker #20 is OPEN'
+  );
 } finally {
   server.close();
   await rm(dir, { recursive: true, force: true });

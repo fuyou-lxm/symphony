@@ -439,24 +439,26 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       option["name"]
     end
 
-    def issue_content(number, repo_with_owner, issue_state, title, labels_truncated?, assignees \\ []) do
-      base = %{
-        "__typename" => "Issue",
-        "id" => "I_#{number}",
-        "number" => number,
-        "title" => title,
-        "body" => "Description for ##{number}",
-        "url" => "https://github.com/#{repo_with_owner}/issues/#{number}",
-        "state" => issue_state,
-        "stateReason" => if(issue_state == "CLOSED", do: "COMPLETED", else: nil),
-        "createdAt" => "2026-12-09T01:00:00Z",
-        "updatedAt" => "2026-12-09T02:00:00Z",
-        "repository" => %{"nameWithOwner" => repo_with_owner},
-        "labels" => %{
-          "pageInfo" => %{"hasNextPage" => labels_truncated?},
-          "nodes" => [%{"name" => "p1"}]
+    def issue_content(number, repo_with_owner, issue_state, title, labels_truncated?, assignees \\ [], extra \\ %{}) do
+      base =
+        %{
+          "__typename" => "Issue",
+          "id" => "I_#{number}",
+          "number" => number,
+          "title" => title,
+          "body" => "Description for ##{number}",
+          "url" => "https://github.com/#{repo_with_owner}/issues/#{number}",
+          "state" => issue_state,
+          "stateReason" => if(issue_state == "CLOSED", do: "COMPLETED", else: nil),
+          "createdAt" => "2026-12-09T01:00:00Z",
+          "updatedAt" => "2026-12-09T02:00:00Z",
+          "repository" => %{"nameWithOwner" => repo_with_owner},
+          "labels" => %{
+            "pageInfo" => %{"hasNextPage" => labels_truncated?},
+            "nodes" => [%{"name" => "p1"}]
+          }
         }
-      }
+        |> Map.merge(extra)
 
       case assignees do
         :omit ->
@@ -501,6 +503,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     field_id = Keyword.get(opts, :field_id, "PVTSSF_status")
     status_updated_at = Keyword.get(opts, :status_updated_at, "2026-12-09T03:00:00Z")
     assignees = Keyword.get(opts, :assignees, [])
+    extra = Keyword.get(opts, :extra, %{})
 
     field_val =
       if is_binary(status_name) do
@@ -517,7 +520,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     %{
       "id" => id,
       "fieldValueByName" => field_val,
-      "content" => FakeGitHubServer.issue_content(number, repo, issue_state, title, truncated?, assignees)
+      "content" => FakeGitHubServer.issue_content(number, repo, issue_state, title, truncated?, assignees, extra)
     }
   end
 
@@ -705,6 +708,39 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     end)
 
     assert {:error, :tracker_error, _, %{number: 50}} = GitHubProject.list_issues(ctx.config)
+
+    Agent.update(ctx.agent, fn s ->
+      blocked_item =
+        project_item("PVTI_51", 51, "Todo",
+          extra: %{
+            "blockedBy" => %{
+              "pageInfo" => %{"hasNextPage" => false},
+              "nodes" => [
+                %{"number" => 253, "state" => "OPEN", "repository" => %{"nameWithOwner" => "Acme/PowerAgent"}},
+                nil,
+                %{"number" => "bad"}
+              ]
+            }
+          }
+        )
+
+      %{s | items: [blocked_item | tl(s.items)]}
+    end)
+
+    assert {:ok, listed_with_blockers} = GitHubProject.list_issues(ctx.config)
+    blocked_51 = Enum.find(listed_with_blockers, &(&1.number == 51))
+    assert blocked_51.blocked_by == [%{ref: "Acme/PowerAgent#253", number: 253, state: "OPEN"}]
+
+    Agent.update(ctx.agent, fn s ->
+      trunc_blocked =
+        project_item("PVTI_52", 52, "Todo",
+          extra: %{"blockedBy" => %{"pageInfo" => %{"hasNextPage" => true}, "nodes" => []}}
+        )
+
+      %{s | items: [trunc_blocked | tl(s.items)]}
+    end)
+
+    assert {:error, :tracker_error, _, %{number: 52}} = GitHubProject.list_issues(ctx.config)
 
     Agent.update(ctx.agent, &%{&1 | bad_items_cursor: true})
     assert {:error, :tracker_error, _, _} = GitHubProject.list_issues(ctx.config)

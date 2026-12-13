@@ -61,6 +61,7 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(issue_body, "Locate the CLI and workflow")
     assert String.contains?(issue_body, "git remote get-url origin")
     assert String.contains?(issue_body, "Never set `--status Todo` in `补单` mode")
+    assert String.contains?(issue_body, "addBlockedBy")
 
     example_path = Path.expand("../priv/agent/templates/WORKFLOW.example.md", __DIR__)
     assert {:ok, %{config: example_fm}} = Core.load_workflow(example_path)
