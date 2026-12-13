@@ -335,24 +335,22 @@ defmodule SymphonyT3.ConfigTest do
     assert Config.worker_by_id(single, "default").id == "default"
     assert Config.worker_by_id(single, "missing") == nil
     assert Config.total_max_concurrent_agents(single) == 4
-    refute Config.worker_matches_assignees?(Config.worker_by_id(single, nil), ["fuyou-lxm"])
 
     fm =
       valid_front_matter(%{
         "t3_project_id" => "proj-local",
+        "assignees" => ["fuyou-lxm", "roadray1999"],
         "max_concurrent_agents" => 5,
         "model_selection" => %{"model" => "gemini-4-neon"},
         "workers" => [
           %{
-            "id" => "ming",
-            "preferred_assignees" => ["fuyou-lxm", "FUYOU-LXM"]
+            "id" => "ming"
           },
           %{
             "id" => "kang",
             "environmentId" => "env-kang",
             "t3_project_id" => "proj-kang",
             "max_concurrent_agents" => 2,
-            "preferred_assignees" => ["roadray1999"],
             "cli_path" => "/Users/kang/.local/bin/symphony-t3",
             "workflow_path" => "/Users/kang/.config/symphony-t3/poweragent/WORKFLOW.md",
             "model_selection" => %{"provider" => "codex", "model" => "gpt-6.2-sol"}
@@ -370,9 +368,6 @@ defmodule SymphonyT3.ConfigTest do
     assert ming.t3_project_id == "proj-local"
     assert ming.max_concurrent_agents == 5
     assert ming.model_selection == %{"model" => "gemini-4-neon"}
-    assert ming.preferred_assignees == ["fuyou-lxm"]
-    assert Config.worker_matches_assignees?(ming, ["FUYOU-LXM"])
-    refute Config.worker_matches_assignees?(ming, ["roadray1999"])
 
     assert kang.id == "kang"
     assert kang.environment_id == "env-kang"
@@ -392,8 +387,10 @@ defmodule SymphonyT3.ConfigTest do
     assert {:error, :invalid_config, _, %{field: "t3.workers[0]"}} =
              Config.from_workflow(valid_front_matter(%{"workers" => ["ming"]}))
 
-    assert {:error, :invalid_config, _, %{field: "t3.workers[0]", unknown_keys: ["extra"]}} =
-             Config.from_workflow(valid_front_matter(%{"workers" => [%{"id" => "ming", "extra" => 1}]}))
+    assert {:error, :invalid_config, _, %{field: "t3.workers[0]", unknown_keys: ["preferred_assignees"]}} =
+             Config.from_workflow(
+               valid_front_matter(%{"workers" => [%{"id" => "ming", "preferred_assignees" => ["fuyou-lxm"]}]})
+             )
 
     for bad_id <- [nil, "", "bad id", 123] do
       assert {:error, :invalid_config, _, %{field: "t3.workers[0].id"}} =
@@ -419,14 +416,6 @@ defmodule SymphonyT3.ConfigTest do
 
     assert {:error, :invalid_config, _, %{field: "t3.workers[0].max_concurrent_agents"}} =
              Config.from_workflow(valid_front_matter(%{"workers" => [%{"id" => "ming", "max_concurrent_agents" => 0}]}))
-
-    assert {:error, :invalid_config, _, %{field: "t3.workers[0].preferred_assignees"}} =
-             Config.from_workflow(valid_front_matter(%{"workers" => [%{"id" => "ming", "preferred_assignees" => []}]}))
-
-    assert {:error, :invalid_config, _, %{field: "t3.workers[0].preferred_assignees"}} =
-             Config.from_workflow(
-               valid_front_matter(%{"workers" => [%{"id" => "ming", "preferred_assignees" => ["bad user"]}]})
-             )
   end
 
   test "validates state lists, non-empty dispatch, and overlapping state names" do

@@ -1530,12 +1530,12 @@ defmodule SymphonyT3.PlanTest do
     multi_config =
       build_config(5, %{
         "thread_title_prefix" => "K",
+        "assignees" => ["fuyou-lxm", "roadray1999"],
         "workers" => [
           %{
             "id" => "ming",
             "t3_project_id" => "proj-ming",
             "max_concurrent_agents" => 2,
-            "preferred_assignees" => ["fuyou-lxm"],
             "cli_path" => "/Users/ming/.local/bin/symphony-t3",
             "workflow_path" => "/Users/ming/.config/symphony-t3/poweragent/WORKFLOW.md",
             "model_selection" => %{"provider" => "antigravity", "model" => "gemini-4-neon"}
@@ -1545,7 +1545,6 @@ defmodule SymphonyT3.PlanTest do
             "environment_id" => "env-kang",
             "t3_project_id" => "proj-kang",
             "max_concurrent_agents" => 2,
-            "preferred_assignees" => ["roadray1999"],
             "cli_path" => "/Users/kang/.local/bin/symphony-t3",
             "workflow_path" => "/Users/kang/.config/symphony-t3/poweragent/WORKFLOW.md",
             "model_selection" => %{"provider" => "codex", "model" => "gpt-6.2-sol"}
@@ -1606,12 +1605,12 @@ defmodule SymphonyT3.PlanTest do
       issue(2, "Rework", assignees: ["roadray1999"], status_updated_at: "2026-12-09T10:00:00Z"),
       issue(3, "In Review", assignees: ["roadray1999"], title: "Remote rename"),
       issue(4, "Done", assignees: ["roadray1999"]),
-      # Preferred kang (1 slot left after kang rework)
+      # Both ming (1/2) and kang (1/2 after rework) have 1 slot -> #5 goes to ming (tie -> first), #6 goes to kang;
+      # #7 matches assignees -> skipped_capacity; #8 belongs to another teammate -> filtered out by t3.assignees
       issue(5, "Todo", assignees: ["roadray1999"], title: "Road task 1"),
-      # Preferred kang, but kang is now full -> overflows to ming (1 slot left after ming WIP #1)
-      issue(6, "Todo", assignees: ["roadray1999"], title: "Road task 2 overflow"),
-      # Both full -> skipped_capacity
-      issue(7, "Todo", assignees: [], title: "Unassigned queued")
+      issue(6, "Todo", assignees: ["fuyou-lxm"], title: "Ming task 2"),
+      issue(7, "Todo", assignees: ["fuyou-lxm"], title: "Queued task"),
+      issue(8, "Todo", assignees: ["MenglingWang"], title: "Out of scan scope")
     ]
 
     result = Plan.compute(issues, threads, multi_config)
@@ -1620,8 +1619,8 @@ defmodule SymphonyT3.PlanTest do
              {"repair", "Acme/PowerAgent#3", "kang"},
              {"release", "Acme/PowerAgent#4", "kang"},
              {"resume", "Acme/PowerAgent#2", "kang"},
-             {"dispatch", "Acme/PowerAgent#5", "kang"},
-             {"dispatch", "Acme/PowerAgent#6", "ming"}
+             {"dispatch", "Acme/PowerAgent#5", "ming"},
+             {"dispatch", "Acme/PowerAgent#6", "kang"}
            ]
 
     assert result.summary.running == 1
@@ -1672,9 +1671,21 @@ defmodule SymphonyT3.PlanTest do
              ~s(/Users/kang/.local/bin/symphony-t3 --workflow "/Users/kang/.config/symphony-t3/poweragent/WORKFLOW.md")
            )
 
-    # Remote dispatch omits cross-machine link_issue and instructs remote Run to call local link_issue
-    assert [%{tool: "t3_thread_launch", arguments: kang_launch}, %{tool: "t3_thread_update", arguments: kang_rename}] =
+    # Local dispatch (#5 on ming) keeps all 3 tool calls without environmentId
+    assert [
+             %{tool: "t3_thread_launch", arguments: ming_launch},
+             %{tool: "link_issue"},
+             %{tool: "t3_thread_update", arguments: ming_rename}
+           ] =
              dispatch_5.tool_calls
+
+    refute Map.has_key?(ming_launch, "environmentId")
+    assert ming_launch["projectId"] == "proj-ming"
+    refute Map.has_key?(ming_rename, "environmentId")
+
+    # Remote dispatch (#6 on kang) omits cross-machine link_issue and instructs remote Run to call local link_issue
+    assert [%{tool: "t3_thread_launch", arguments: kang_launch}, %{tool: "t3_thread_update", arguments: kang_rename}] =
+             dispatch_6.tool_calls
 
     assert kang_launch["environmentId"] == "env-kang"
     assert kang_launch["projectId"] == "proj-kang"
@@ -1682,23 +1693,11 @@ defmodule SymphonyT3.PlanTest do
 
     assert String.contains?(
              kang_launch["message"],
-             ~s[call local `link_issue(url: "https://github.com/Acme/PowerAgent/issues/5")`]
+             ~s[call local `link_issue(url: "https://github.com/Acme/PowerAgent/issues/6")`]
            )
 
     assert String.contains?(kang_launch["message"], "/Users/kang/.local/bin/symphony-t3")
     assert kang_rename["environmentId"] == "env-kang"
-
-    # Local dispatch keeps all 3 tool calls without environmentId
-    assert [
-             %{tool: "t3_thread_launch", arguments: ming_launch},
-             %{tool: "link_issue"},
-             %{tool: "t3_thread_update", arguments: ming_rename}
-           ] =
-             dispatch_6.tool_calls
-
-    refute Map.has_key?(ming_launch, "environmentId")
-    assert ming_launch["projectId"] == "proj-ming"
-    refute Map.has_key?(ming_rename, "environmentId")
 
     # Offline kang: no repair/release/resume/dispatch on kang; ming still handles its own capacity
     offline_result = Plan.compute(issues, threads, multi_config, unavailable_workers: ["kang"])
@@ -1775,27 +1774,26 @@ defmodule SymphonyT3.PlanTest do
              Plan.parse_snapshot([%{"threadId" => "t-1", "status" => "idle"}], minimal_remote_cfg)
   end
 
-  test "multi-worker dispatch balances unmatched and overflow issues proportionally by used/max ratio" do
+  test "multi-worker dispatch decouples assignees (scan filter only) from balanced 5:2 worker routing" do
     balanced_cfg =
       build_config(5, %{
+        "assignees" => ["fuyou-lxm", "roadray1999"],
         "workers" => [
           %{
             "id" => "ming",
             "t3_project_id" => "proj-ming",
-            "max_concurrent_agents" => 5,
-            "preferred_assignees" => ["fuyou-lxm"]
+            "max_concurrent_agents" => 5
           },
           %{
             "id" => "kang",
             "environment_id" => "env-kang",
             "t3_project_id" => "proj-kang",
-            "max_concurrent_agents" => 2,
-            "preferred_assignees" => ["roadray1999"]
+            "max_concurrent_agents" => 2
           }
         ]
       })
 
-    # 7 unassigned Todo issues distribute in exact 5:2 proportional ratio:
+    # 7 scanned Todo issues (all assigned to fuyou-lxm) distribute in exact 5:2 proportional ratio:
     # 1: ming (0/5 vs 0/2 tie -> ming)
     # 2: kang (1/5=20% vs 0/2=0% -> kang)
     # 3: ming (1/5=20% vs 1/2=50% -> ming)
@@ -1803,7 +1801,11 @@ defmodule SymphonyT3.PlanTest do
     # 5: kang (3/5=60% vs 1/2=50% -> kang)
     # 6: ming (kang full -> ming)
     # 7: ming (kang full -> ming)
-    issues = Enum.map(1..8, &issue(&1, "Todo", assignees: []))
+    # 9 (other teammate): excluded by t3.assignees scan filter
+    issues =
+      Enum.map(1..8, &issue(&1, "Todo", assignees: ["fuyou-lxm"])) ++
+        [issue(9, "Todo", assignees: ["MenglingWang"])]
+
     result = Plan.compute(issues, [], balanced_cfg)
 
     assert Enum.map(result.actions, &{&1.issue_ref, &1.worker}) == [
@@ -1819,18 +1821,18 @@ defmodule SymphonyT3.PlanTest do
     assert result.summary.dispatched == 7
     assert result.summary.skipped_capacity == 1
 
-    # When ming already has 2/5 (40%) and kang has 0/2 (0%), an unassigned issue goes to kang first,
-    # while a fuyou-lxm issue still respects preferred_assignees -> ming
+    # When ming already has 2/5 (40%) and kang has 0/2 (0%), the next fuyou-lxm Todo goes to kang first
+    # because assignees do not bind machines
     preloaded_threads = [
       %{managed: true, worker: "ming", thread_id: "t-10", status: "running", issue_ref: "Acme/PowerAgent#10"},
       %{managed: true, worker: "ming", thread_id: "t-11", status: "running", issue_ref: "Acme/PowerAgent#11"}
     ]
 
     mixed_issues = [
-      issue(10, "In Progress"),
-      issue(11, "In Progress"),
-      issue(20, "Todo", assignees: []),
-      issue(21, "Todo", assignees: ["fuyou-lxm"])
+      issue(10, "In Progress", assignees: ["fuyou-lxm"]),
+      issue(11, "In Progress", assignees: ["fuyou-lxm"]),
+      issue(20, "Todo", assignees: ["fuyou-lxm"]),
+      issue(21, "Todo", assignees: ["roadray1999"])
     ]
 
     mixed_result = Plan.compute(mixed_issues, preloaded_threads, balanced_cfg)

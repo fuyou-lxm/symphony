@@ -843,7 +843,6 @@ t3:
     - id: ming
       t3_project_id: proj-ming
       max_concurrent_agents: 2
-      preferred_assignees: [fuyou-lxm]
       model_selection:
         provider: antigravity
         model: gemini-4-neon
@@ -851,7 +850,6 @@ t3:
       environment_id: env-kang-smoke
       t3_project_id: proj-kang
       max_concurrent_agents: 2
-      preferred_assignees: [roadray1999]
       cli_path: /Users/kang/.local/bin/symphony-t3
       workflow_path: /Users/kang/.config/symphony-t3/poweragent/WORKFLOW.md
       model_selection:

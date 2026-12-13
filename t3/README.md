@@ -101,7 +101,7 @@ Prompt body for {{ issue.identifier }} ({{ issue.url }})
 - `exclude_labels`：可选非空标签字符串列表（大小写不敏感去重）。配置后，带有其中任意标签的 `Todo` Issue 不会被 `plan` 派发新 Lead（适合屏蔽 `triage:follow-up` 补单或待决策单）；已由托管线程接管的 `Rework` 唤醒和 `Done` 归档不受影响。
 - `base_ref`：不含空白的 git ref（如 `origin/master`），会写入 `dispatch` 动作的 `workspaceStrategy.baseRef`。
 - `model_selection`：派发新 Lead 时使用的模型配置（`model` 必填；可选 `provider`、`instance_id` / `instanceId` 与 `options`），输出时统一规范化为驼峰 `modelSelection`。
-- `workers`：可选多节点池配置（由单台调度机统一编排本机 + 远端 T3 Linked Environment 机器）。每个节点支持 `id`、`environment_id`（远端必填，本机省略）、`t3_project_id`（远端必填）、`max_concurrent_agents`、`model_selection`、`preferred_assignees`（优先路由列表，未命中或满槽/离线时按 `used / max_concurrent_agents` 最小占用率在在线节点间均衡分配）、`cli_path` 与 `workflow_path`。槽位按节点分别以「`In Progress` ∪ 运行中托管线程」去重计数（推到 `In Review` / `Test` / `Done` 且线程空闲时释放）。
+- `workers`：可选多节点执行池配置（由单台调度机统一编排本机 + 远端 T3 Linked Environment 机器），与责任人完全解耦（`t3.assignees` 仅作为扫描范围过滤策略，不绑定任何机器）。每个节点支持 `id`、`environment_id`（远端必填，本机省略）、`t3_project_id`（远端必填）、`max_concurrent_agents`、`model_selection`、`cli_path` 与 `workflow_path`。新 `Todo` 统一按 `used / max_concurrent_agents` 最小占用率在所有在线空闲节点间均衡分配；槽位按节点分别以「`In Progress` ∪ 运行中托管线程」去重计数（推到 `In Review` / `Test` / `Done` 且线程空闲时释放）。
 
 ### 鉴权、代理与证书
 

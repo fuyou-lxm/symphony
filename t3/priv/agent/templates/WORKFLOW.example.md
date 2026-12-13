@@ -25,17 +25,16 @@ t3:
   #     thought_level: high
   max_concurrent_agents: 2
   # Optional: multi-machine worker pool orchestrated by one Machine A Symphony thread.
-  # Each worker has its own WIP cap (In Progress union running), preferred_assignees, model_selection, and optional remote environment_id.
+  # Assignees (`t3.assignees`) act purely as the intake/scan filter; workers are a decoupled execution pool
+  # balanced by lowest WIP utilization (`used / max_concurrent_agents`, where WIP = In Progress union running).
   # workers:
   #   - id: primary
   #     t3_project_id: <local-t3-project-id>
   #     max_concurrent_agents: 5
-  #     preferred_assignees: [your-github-login]
   #   - id: remote-mac
   #     environment_id: <linked-environment-id>
   #     t3_project_id: <remote-t3-project-id>
   #     max_concurrent_agents: 2
-  #     preferred_assignees: [teammate-github-login]
   #     cli_path: /Users/teammate/.local/bin/symphony-t3
   #     workflow_path: /Users/teammate/.config/symphony-t3/your-project/WORKFLOW.md
   states:

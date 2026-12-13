@@ -33,7 +33,6 @@ defmodule SymphonyT3.Config do
     "t3_project_id",
     "max_concurrent_agents",
     "model_selection",
-    "preferred_assignees",
     "cli_path",
     "workflow_path"
   ]
@@ -46,7 +45,6 @@ defmodule SymphonyT3.Config do
           t3_project_id: String.t() | nil,
           max_concurrent_agents: pos_integer(),
           model_selection: map() | nil,
-          preferred_assignees: [String.t()],
           cli_path: String.t() | nil,
           workflow_path: String.t() | nil
         }
@@ -221,7 +219,6 @@ defmodule SymphonyT3.Config do
         t3_project_id: config.t3_project_id,
         max_concurrent_agents: config.max_concurrent_agents,
         model_selection: config.model_selection,
-        preferred_assignees: [],
         cli_path: nil,
         workflow_path: nil
       }
@@ -233,15 +230,6 @@ defmodule SymphonyT3.Config do
 
   def worker_by_id(%__MODULE__{} = config, id) when is_binary(id) do
     Enum.find(effective_workers(config), &(&1.id == id))
-  end
-
-  @spec worker_matches_assignees?(worker(), [String.t()]) :: boolean()
-  def worker_matches_assignees?(%{preferred_assignees: []}, issue_assignees) when is_list(issue_assignees), do: false
-
-  def worker_matches_assignees?(%{preferred_assignees: preferred}, issue_assignees)
-      when is_list(preferred) and is_list(issue_assignees) do
-    preferred_set = MapSet.new(preferred, &normalize_key/1)
-    Enum.any?(issue_assignees, &MapSet.member?(preferred_set, normalize_key(&1)))
   end
 
   @spec total_max_concurrent_agents(t()) :: pos_integer()
@@ -502,7 +490,6 @@ defmodule SymphonyT3.Config do
          {:ok, t3_project_id} <- parse_worker_project_id(entry, environment_id, defaults.t3_project_id, scope),
          {:ok, max_agents} <- parse_worker_max_agents(Map.get(entry, "max_concurrent_agents"), defaults, scope),
          {:ok, model_selection} <- parse_worker_model_selection(entry, defaults.model_selection),
-         {:ok, preferred} <- parse_worker_preferred_assignees(Map.get(entry, "preferred_assignees"), scope),
          {:ok, cli_path} <- parse_optional_string(Map.get(entry, "cli_path"), "#{scope}.cli_path"),
          {:ok, workflow_path} <- parse_optional_string(Map.get(entry, "workflow_path"), "#{scope}.workflow_path") do
       {:ok,
@@ -512,7 +499,6 @@ defmodule SymphonyT3.Config do
          t3_project_id: t3_project_id,
          max_concurrent_agents: max_agents,
          model_selection: model_selection,
-         preferred_assignees: preferred,
          cli_path: cli_path,
          workflow_path: workflow_path
        }, next_seen}
@@ -587,23 +573,6 @@ defmodule SymphonyT3.Config do
       nil -> {:ok, default_model}
       raw -> parse_model_selection(raw)
     end
-  end
-
-  defp parse_worker_preferred_assignees(nil, _scope), do: {:ok, []}
-
-  defp parse_worker_preferred_assignees(raw, scope) when is_list(raw) and raw != [] do
-    if Enum.all?(raw, &valid_assignee_login?/1) do
-      {:ok, Enum.uniq_by(raw, &String.downcase/1)}
-    else
-      field = "#{scope}.preferred_assignees"
-      {:error, :invalid_config, "#{field} must contain non-empty GitHub logins without whitespace", %{field: field}}
-    end
-  end
-
-  defp parse_worker_preferred_assignees(_, scope) do
-    field = "#{scope}.preferred_assignees"
-
-    {:error, :invalid_config, "#{field} must be a non-empty list of GitHub logins without whitespace", %{field: field}}
   end
 
   defp parse_states(t3) do

@@ -1467,12 +1467,10 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
           - id: ming
             t3_project_id: proj-ming
             max_concurrent_agents: 2
-            preferred_assignees: [fuyou-lxm]
           - id: kang
             environment_id: env-kang
             t3_project_id: proj-kang
             max_concurrent_agents: 2
-            preferred_assignees: [other-teammate]
         states:
           dispatch: [Todo]
           in_progress: [In Progress]
@@ -1496,12 +1494,14 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     StringIO.close(mw_io)
 
+    # ming already holds manual In Progress #20 (1/2 = 50%) while kang is 0/2 (0%),
+    # so balanced dispatch routes #10 to kang first (1/2) and #11 to ming (tie -> first worker)
     assert {:ok, %{actions: [mw_dispatch_10, mw_dispatch_11]}} = mw_plan
     assert mw_dispatch_10.issue_ref == "Acme/PowerAgent#10"
-    assert mw_dispatch_10.worker == "ming"
+    assert mw_dispatch_10.worker == "kang"
+    assert hd(mw_dispatch_10.tool_calls).arguments["environmentId"] == "env-kang"
     assert mw_dispatch_11.issue_ref == "Acme/PowerAgent#11"
-    assert mw_dispatch_11.worker == "kang"
-    assert hd(mw_dispatch_11.tool_calls).arguments["environmentId"] == "env-kang"
+    assert mw_dispatch_11.worker == "ming"
 
     filtered_wf = Path.join(ctx.dir, "FILTERED_WORKFLOW.md")
 

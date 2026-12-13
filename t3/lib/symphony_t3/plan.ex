@@ -1003,7 +1003,7 @@ defmodule SymphonyT3.Plan do
   end
 
   defp schedule_dispatch_for_issue(issue, archived_counts, config, workers, unavailable_set, acc, slots, skipped) do
-    case pick_dispatch_worker(issue, workers, slots, unavailable_set) do
+    case pick_dispatch_worker(workers, slots, unavailable_set) do
       nil ->
         {acc, slots, skipped + 1}
 
@@ -1024,17 +1024,12 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp pick_dispatch_worker(issue, workers, slots, unavailable_set) do
-    assignees = List.wrap(Map.get(issue, :assignees))
-
-    eligible =
-      Enum.filter(workers, fn worker ->
-        not MapSet.member?(unavailable_set, worker.id) and Map.fetch!(slots, worker.id) > 0
-      end)
-
-    preferred = Enum.filter(eligible, &Config.worker_matches_assignees?(&1, assignees))
-    candidates = if preferred != [], do: preferred, else: eligible
-    select_least_loaded_worker(candidates, slots)
+  defp pick_dispatch_worker(workers, slots, unavailable_set) do
+    workers
+    |> Enum.filter(fn worker ->
+      not MapSet.member?(unavailable_set, worker.id) and Map.fetch!(slots, worker.id) > 0
+    end)
+    |> select_least_loaded_worker(slots)
   end
 
   defp select_least_loaded_worker([], _slots), do: nil
@@ -1069,7 +1064,7 @@ defmodule SymphonyT3.Plan do
         open_in_progress?(issue, config) and Map.get(owned_by_ref, issue.ref, []) == [] and
           issue_matches_assignees?(issue, config)
       end)
-      |> Enum.map(fn issue -> {manual_in_progress_worker_id(issue, workers), issue.ref} end)
+      |> Enum.map(fn issue -> {hd(workers).id, issue.ref} end)
 
     occupied_pairs = MapSet.new(thread_pairs ++ manual_pairs)
 
@@ -1084,12 +1079,6 @@ defmodule SymphonyT3.Plan do
 
   defp open_in_progress?(issue, config) do
     issue.issue_state == "OPEN" and role_for(issue, config) == :in_progress
-  end
-
-  defp manual_in_progress_worker_id(issue, workers) do
-    assignees = List.wrap(Map.get(issue, :assignees))
-    matched = Enum.find(workers, &Config.worker_matches_assignees?(&1, assignees))
-    (matched || hd(workers)).id
   end
 
   defp initial_worker_slots(workers, used_by_worker, unavailable_set) do
