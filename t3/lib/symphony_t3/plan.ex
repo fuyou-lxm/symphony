@@ -33,6 +33,7 @@ defmodule SymphonyT3.Plan do
           required(:managed) => boolean(),
           optional(:worker) => String.t(),
           optional(:updated_at) => DateTime.t() | nil,
+          optional(:last_merging_wake_at) => DateTime.t() | nil,
           optional(:repair) => :link | :rename,
           optional(:conflict) => :missing_primary_link
         }
@@ -295,6 +296,7 @@ defmodule SymphonyT3.Plan do
 
     with {:ok, status} <- parse_thread_status(Map.get(entry, "status"), thread_id),
          {:ok, updated_at} <- parse_thread_updated_at(entry, thread_id),
+         {:ok, merging_wake} <- parse_last_merging_wake_at(entry, thread_id),
          {:ok, managed} <- parse_managed(entry, thread_id),
          {:ok, {refs, repair, conflict}} <- resolve_thread_issue_ref(entry, config, thread_id, managed, remote?) do
       worker_tag = if Config.multi_worker?(config), do: worker.id, else: nil
@@ -302,6 +304,7 @@ defmodule SymphonyT3.Plan do
       threads =
         Enum.map(refs, fn ref ->
           thread_record(thread_id, status, ref, updated_at, managed, repair, conflict, worker_tag)
+          |> maybe_put_merging_wake(merging_wake)
         end)
 
       {:keep, threads, next_seen}
@@ -314,6 +317,9 @@ defmodule SymphonyT3.Plan do
     |> maybe_put_arg(:repair, repair)
     |> maybe_put_arg(:conflict, conflict)
   end
+
+  defp maybe_put_merging_wake(record, :absent), do: record
+  defp maybe_put_merging_wake(record, {:present, dt}), do: Map.put(record, :last_merging_wake_at, dt)
 
   defp parse_thread_worker(entry, config) do
     with {:ok, explicit_worker} <- extract_optional_worker_name(entry),
@@ -454,6 +460,20 @@ defmodule SymphonyT3.Plan do
 
     with {:ok, maybe_ts} <- extract_dual_optional_string(entry, "updated_at", "updatedAt", details) do
       parse_optional_thread_datetime(maybe_ts, thread_id)
+    end
+  end
+
+  defp parse_last_merging_wake_at(entry, thread_id) do
+    if Map.has_key?(entry, "last_merging_wake_at") or Map.has_key?(entry, "lastMergingWakeAt") do
+      details = %{thread_id: thread_id}
+
+      with {:ok, maybe_ts} <-
+             extract_dual_optional_string(entry, "last_merging_wake_at", "lastMergingWakeAt", details),
+           {:ok, dt} <- parse_optional_thread_datetime(maybe_ts, thread_id) do
+        {:ok, {:present, dt}}
+      end
+    else
+      {:ok, :absent}
     end
   end
 
@@ -993,13 +1013,31 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp merging_thread_predates_entry?(issue, thread) do
-    case {Map.get(thread, :updated_at), parse_iso8601(Map.get(issue, :status_updated_at))} do
-      {%DateTime{} = thread_dt, %DateTime{} = status_dt} ->
-        thread.status == "idle" and DateTime.compare(thread_dt, status_dt) == :lt
+  defp merging_thread_predates_entry?(issue, %{status: "idle"} = thread) do
+    case parse_iso8601(Map.get(issue, :status_updated_at)) do
+      %DateTime{} = status_dt ->
+        merging_cycle_unwoken?(thread, status_dt)
 
-      _ ->
+      nil ->
         false
+    end
+  end
+
+  defp merging_thread_predates_entry?(_issue, _thread), do: false
+
+  defp merging_cycle_unwoken?(thread, status_dt) do
+    case Map.fetch(thread, :last_merging_wake_at) do
+      {:ok, nil} ->
+        true
+
+      {:ok, %DateTime{} = wake_dt} ->
+        DateTime.compare(wake_dt, status_dt) == :lt
+
+      :error ->
+        case Map.get(thread, :updated_at) do
+          %DateTime{} = thread_dt -> DateTime.compare(thread_dt, status_dt) == :lt
+          _ -> false
+        end
     end
   end
 
@@ -1481,7 +1519,7 @@ defmodule SymphonyT3.Plan do
     Issue #{action.issue_ref} entered #{action.status} at status_updated_at #{action.status_updated_at}.
     Continue only in this original managed Lead thread #{action.thread_id} and its bound worktree. Keep the issue in #{action.status} during this merge attempt.
     Follow the repository WORKFLOW.md Merging contract, including the current candidate helper and guard bound to this exact status_updated_at and the exact current candidate.
-    Read back the current board state and approval cycle. Validate explicit human authorization for the repository, PR, base and head SHA before any merge. This wake-up and the board state alone do not grant authorization. Never grant or fabricate approval.
+    Read back the current board state and merge cycle. Validate the frozen PR candidate binding and guard checks for the repository, PR, base and head SHA before any merge. This wake-up and the board state alone do not bypass guard checks. Never grant or fabricate approval or candidate metadata.
     Do not introduce unapproved feature edits in Merging; sync the target base branch only as authorized by the repository WORKFLOW.md Merging contract when clean and re-verified, returning to In Review on conflicts or failed checks. Use power-land only when the contract authorizes it and all eligibility checks pass.
     Before any merge, reconcile prior attempts against the current remote PR and target branch. If an attempt's outcome is unknown, reconcile only. Do not retry or issue a duplicate merge after interruption.
     Use this worker's Symphony CLI for status updates: #{cli_prefix}

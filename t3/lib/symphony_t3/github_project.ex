@@ -848,9 +848,10 @@ defmodule SymphonyT3.GitHubProject do
     with {:ok, {from_role, canonical_from}} <- Config.state_role(config, from),
          {:ok, {to_role, canonical_to}} <- Config.state_role(config, to),
          :ok <- ensure_test_entry(config, from_role, canonical_from, canonical_to),
+         :ok <- ensure_merging_entry(from_role, canonical_from, to_role, canonical_to),
          :ok <- ensure_review_exit(config, canonical_from, to_role, canonical_to),
          :ok <- ensure_merging_exit(from_role, canonical_from, to_role, canonical_to) do
-      if to_role in [:terminal, :merging] do
+      if to_role == :terminal do
         {:error, :transition_not_allowed,
          "Transition #{inspect(from)} -> #{inspect(to)} into #{to_role} state #{inspect(canonical_to)} is human-only",
          %{from: from, to: to, role: to_role}}
@@ -867,11 +868,25 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
+  defp ensure_merging_entry(from_role, from, to_role, to) do
+    allowed_from? =
+      from_role == :in_progress or
+        (from_role == :hold and same_name?(from, "In Review")) or
+        same_name?(from, to)
+
+    if to_role == :merging and not allowed_from? do
+      {:error, :transition_not_allowed, "Merging requires a transition from In Progress or In Review through the CLI",
+       %{from: from, to: to, role: :merging, required_from_role: :in_progress}}
+    else
+      :ok
+    end
+  end
+
   defp ensure_review_exit(config, from, to_role, to) do
     if config.states.merging != [] and same_name?(from, "In Review") and
          not same_name?(from, to) and to_role not in [:in_progress, :terminal, :merging] do
       {:error, :transition_not_allowed,
-       "In Review can only resume In Progress through the CLI; other exits require the human Project board",
+       "In Review can only transition to In Progress or Merging through the CLI; other exits require the human Project board",
        %{from: from, to: to, required_to_role: :in_progress}}
     else
       :ok

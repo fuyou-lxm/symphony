@@ -647,14 +647,16 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     """
   end
 
-  test "all status-writing commands reject configured Merging before any tracker request", ctx do
+  test "Merging CLI writes allow In Progress/In Review/idempotent transitions and reject other sources, create, and enroll",
+       ctx do
     text = File.read!(ctx.workflow_path)
     File.write!(ctx.workflow_path, String.replace(text, "resume: [Rework]", "resume: [Rework]\n    merging: [Merging]"))
 
     for status <- ["Merging", " merging ", "MERGING"] do
       for args <- [
-            ["issue", "status", "Acme/PowerAgent#10", "--from", "In Review", "--to", status],
-            ["issue", "status", "Acme/PowerAgent#10", "--from", "Merging", "--to", status],
+            ["issue", "status", "Acme/PowerAgent#10", "--from", "Todo", "--to", status],
+            ["issue", "status", "Acme/PowerAgent#10", "--from", "Rework", "--to", status],
+            ["issue", "status", "Acme/PowerAgent#10", "--from", "Test", "--to", status],
             ["issue", "create", "--title", "Unauthorized merge", "--body", "Synthetic body", "--status", status],
             ["issue", "enroll", "Acme/PowerAgent#10", "--status", status]
           ] do
@@ -666,6 +668,47 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert Agent.get(ctx.agent, & &1.queries) == []
     assert Agent.get(ctx.agent, & &1.mutations) == []
     assert Agent.get(ctx.agent, & &1.created_issues) == []
+
+    Agent.update(ctx.agent, fn state ->
+      fields =
+        Enum.map(state.fields, fn field ->
+          Map.update!(field, "options", &(&1 ++ [%{"id" => "opt-merging", "name" => "Merging"}]))
+        end)
+
+      %{state | fields: fields}
+    end)
+
+    for from_status <- ["In Progress", "In Review"] do
+      Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, from_status)], mutations: []})
+
+      assert {:ok, %{from: ^from_status, to: "Merging", changed: true}} =
+               CLI.evaluate([
+                 "--workflow",
+                 ctx.workflow_path,
+                 "issue",
+                 "status",
+                 "Acme/PowerAgent#10",
+                 "--from",
+                 from_status,
+                 "--to",
+                 " merging "
+               ])
+    end
+
+    Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, "Merging")], mutations: []})
+
+    assert {:ok, %{from: "Merging", to: "Merging", changed: false}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "status",
+               "Acme/PowerAgent#10",
+               "--from",
+               "Merging",
+               "--to",
+               "Merging"
+             ])
   end
 
   test "enabled Merging requires its role for every CLI path into Test", ctx do

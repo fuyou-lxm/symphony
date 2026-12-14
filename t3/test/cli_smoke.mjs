@@ -990,8 +990,8 @@ Work on {{ issue.identifier }}
 `);
   const beforeMergingWrites = mutationsCount;
   for (const args of [
-    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'In Review', '--to', 'Merging'],
-    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Merging', '--to', 'Merging'],
+    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Todo', '--to', 'Merging'],
+    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Test', '--to', 'Merging'],
     ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Merging', '--to', 'Rework'],
     ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Merging', '--to', 'In Progress'],
     ['issue', 'enroll', 'Acme/PowerAgent#77', '--status', ' merging '],
@@ -1030,6 +1030,10 @@ Work on {{ issue.identifier }}
   assert.equal(uncertainPlan.code, 0);
   assert.equal(uncertainPlan.body.data.actions.some((action) => action.phase === 'merging'), false);
   assert.ok(uncertainPlan.body.data.actions.some((action) => action.reason === 'merging_outcome_pending' && action.issue_ref === 'Acme/PowerAgent#81'));
+  mergeThreads[1].last_merging_wake_at = null;
+  const selfEnqueuedPlan = await runCli(['--workflow', mergingWorkflowPath, 'plan', '--threads', '-'], JSON.stringify(mergeThreads));
+  assert.equal(selfEnqueuedPlan.code, 0);
+  assert.equal(selfEnqueuedPlan.body.data.actions.filter((action) => action.phase === 'merging').length, 1);
   assert.equal(mutationsCount, beforeMergingWrites);
 
 } finally {

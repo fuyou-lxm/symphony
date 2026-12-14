@@ -1968,7 +1968,7 @@ defmodule SymphonyT3.PlanTest do
     assert args["message"] =~ "WORKFLOW.md Merging contract"
     assert args["message"] =~ "exact current candidate"
     assert args["message"] =~ "2026-12-09T10:00:00Z"
-    assert args["message"] =~ "Never grant or fabricate approval"
+    assert args["message"] =~ "Never grant or fabricate approval or candidate metadata"
     assert args["message"] =~ "Do not introduce unapproved feature edits in Merging"
     assert args["message"] =~ "power-land only"
     assert args["message"] =~ "outcome is unknown, reconcile only"
@@ -2005,6 +2005,75 @@ defmodule SymphonyT3.PlanTest do
     interrupted = merge_owner(2, %{updated_at: ~U[2026-12-09 11:30:00Z]})
     result = Plan.compute([hd(issues), issue(2, "Test")], [merge_owner(1), interrupted], merging_config())
     assert [%{action: "resume", issue_ref: "Acme/PowerAgent#1"}] = result.actions
+
+    # Lead self-transitioned In Progress -> Merging: thread.updated_at is after status_updated_at,
+    # but explicit last_merging_wake_at proves this cycle has not been woken yet.
+    lead_enqueued = merge_owner(1, %{updated_at: ~U[2026-12-09 10:00:15Z], last_merging_wake_at: nil})
+    woken_result = Plan.compute([hd(issues)], [lead_enqueued], merging_config())
+    assert [%{action: "resume", phase: "merging", issue_ref: "Acme/PowerAgent#1"}] = woken_result.actions
+
+    re_entered =
+      merge_owner(1, %{
+        updated_at: ~U[2026-12-09 10:00:15Z],
+        last_merging_wake_at: ~U[2026-12-09 09:00:00Z]
+      })
+
+    assert [%{action: "resume", phase: "merging", issue_ref: "Acme/PowerAgent#1"}] =
+             Plan.compute([hd(issues)], [re_entered], merging_config()).actions
+
+    already_woken =
+      merge_owner(1, %{
+        updated_at: ~U[2026-12-09 10:00:15Z],
+        last_merging_wake_at: ~U[2026-12-09 10:00:00Z]
+      })
+
+    assert [%{action: "report", reason: "merging_outcome_pending", issue_ref: "Acme/PowerAgent#1"}] =
+             Plan.compute([hd(issues)], [already_woken], merging_config()).actions
+
+    assert {:ok, [%{last_merging_wake_at: nil}]} =
+             Plan.parse_threads(
+               [
+                 %{
+                   "threadId" => "lead-1",
+                   "status" => "idle",
+                   "managed" => true,
+                   "issue_ref" => "Acme/PowerAgent#1",
+                   "issues" => [%{"scope" => "Acme/PowerAgent", "key" => "1"}],
+                   "last_merging_wake_at" => nil
+                 }
+               ],
+               merging_config()
+             )
+
+    assert {:ok, [%{last_merging_wake_at: ~U[2026-12-09 09:00:00Z]}]} =
+             Plan.parse_threads(
+               [
+                 %{
+                   "threadId" => "lead-1",
+                   "status" => "idle",
+                   "managed" => true,
+                   "issue_ref" => "Acme/PowerAgent#1",
+                   "issues" => [%{"scope" => "Acme/PowerAgent", "key" => "1"}],
+                   "lastMergingWakeAt" => "2026-12-09T09:00:00Z"
+                 }
+               ],
+               merging_config()
+             )
+
+    assert {:error, :invalid_threads, _, _} =
+             Plan.parse_threads(
+               [
+                 %{
+                   "threadId" => "lead-1",
+                   "status" => "idle",
+                   "managed" => true,
+                   "issue_ref" => "Acme/PowerAgent#1",
+                   "issues" => [%{"scope" => "Acme/PowerAgent", "key" => "1"}],
+                   "last_merging_wake_at" => "not-a-timestamp"
+                 }
+               ],
+               merging_config()
+             )
   end
 
   test "Merging fails closed on missing revision, missing or duplicate owners and conflicts, while using a dedicated global serial lane" do
