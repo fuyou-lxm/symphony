@@ -328,7 +328,8 @@ defmodule SymphonyT3.GitHubProject do
     labels = normalize_requested_values(Map.get(attrs, :labels, []))
     assignees = normalize_requested_values(Map.get(attrs, :assignees, []))
 
-    with {:ok, token} <- fetch_token(config),
+    with :ok <- ensure_initial_status_allowed(config, raw_status),
+         {:ok, token} <- fetch_token(config),
          {:ok, field} <- resolve_status_field(config, token),
          {:ok, option} <- select_field_option(field, raw_status),
          {:ok, {repo_id, repo_labels}} <- fetch_repo_metadata(config, token, labels != [], nil, []),
@@ -342,7 +343,8 @@ defmodule SymphonyT3.GitHubProject do
   @spec enroll_issue(Config.t(), String.t(), String.t()) :: {:ok, map()} | error_tuple()
   def enroll_issue(%Config{} = config, raw_ref, raw_status)
       when is_binary(raw_ref) and is_binary(raw_status) do
-    with {:ok, parsed} <- parse_issue_ref(raw_ref, config),
+    with :ok <- ensure_initial_status_allowed(config, raw_status),
+         {:ok, parsed} <- parse_issue_ref(raw_ref, config),
          {:ok, token} <- fetch_token(config),
          {:ok, field} <- resolve_status_field(config, token),
          {:ok, option} <- select_field_option(field, raw_status),
@@ -711,12 +713,13 @@ defmodule SymphonyT3.GitHubProject do
   end
 
   defp validate_transition_states(config, from, to) do
-    with {:ok, {_from_role, canonical_from}} <- Config.state_role(config, from),
-         {:ok, {to_role, canonical_to}} <- Config.state_role(config, to) do
-      if to_role == :terminal do
+    with {:ok, {from_role, canonical_from}} <- Config.state_role(config, from),
+         {:ok, {to_role, canonical_to}} <- Config.state_role(config, to),
+         :ok <- ensure_test_entry(config, from_role, canonical_to) do
+      if to_role in [:terminal, :merging] do
         {:error, :transition_not_allowed,
-         "Transition #{inspect(from)} -> #{inspect(to)} into terminal state #{inspect(canonical_to)} is human-only",
-         %{from: from, to: to, role: :terminal}}
+         "Transition #{inspect(from)} -> #{inspect(to)} into #{to_role} state #{inspect(canonical_to)} is human-only",
+         %{from: from, to: to, role: to_role}}
       else
         {:ok, canonical_from, canonical_to}
       end
@@ -724,6 +727,29 @@ defmodule SymphonyT3.GitHubProject do
       :error ->
         {:error, :transition_not_allowed, "Transition #{inspect(from)} -> #{inspect(to)} uses an unconfigured state",
          %{from: from, to: to}}
+
+      {:error, _, _, _} = error ->
+        error
+    end
+  end
+
+  defp ensure_initial_status_allowed(config, status) do
+    case Config.state_role(config, status) do
+      {:ok, {:merging, canonical}} ->
+        {:error, :transition_not_allowed, "Setting #{inspect(canonical)} is human-only on the Project board",
+         %{to: status, role: :merging}}
+
+      _ ->
+        ensure_test_entry(config, nil, status)
+    end
+  end
+
+  defp ensure_test_entry(config, from_role, target) do
+    if config.states.merging != [] and same_name?(target, "Test") and from_role != :merging do
+      {:error, :transition_not_allowed, "Test requires a transition from the configured Merging role",
+       %{to: target, required_from_role: :merging}}
+    else
+      :ok
     end
   end
 

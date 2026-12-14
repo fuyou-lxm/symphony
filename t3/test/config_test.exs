@@ -33,6 +33,7 @@ defmodule SymphonyT3.ConfigTest do
     assert config.endpoint == "https://api.github.com/graphql"
     assert config.token_env == nil
     assert config.base_ref == nil
+    assert config.states.merging == []
     assert config.model_selection == nil
     assert config.max_concurrent_agents == 1
     assert Config.matches_assignees?(config, [])
@@ -45,6 +46,18 @@ defmodule SymphonyT3.ConfigTest do
     assert {:ok, {:terminal, "Done"}} = Config.state_role(config, "DONE")
     assert :error = Config.state_role(config, "Backlog")
     assert :error = Config.state_role(config, nil)
+  end
+
+  test "merging is an optional disjoint state category" do
+    front = valid_front_matter()
+    states = Map.put(front["t3"]["states"], "merging", ["Merging"])
+    assert {:ok, config} = Config.from_workflow(put_in(front, ["t3", "states"], states))
+    assert {:ok, {:merging, "Merging"}} = Config.state_role(config, " merging ")
+
+    for invalid <- ["Merging", nil, [""], [42], ["Merging", " merging "], ["In Review"]] do
+      assert {:error, :invalid_config, _, _} =
+               Config.from_workflow(put_in(front, ["t3", "states"], Map.put(states, "merging", invalid)))
+    end
   end
 
   test "parses explicit optional fields under t3 including base_ref and model_selection" do
@@ -104,7 +117,15 @@ defmodule SymphonyT3.ConfigTest do
            }
 
     assert config.max_concurrent_agents == 4
-    assert config.states == %{dispatch: ["Todo"], in_progress: ["Working"], resume: [], hold: [], terminal: ["Done"]}
+
+    assert config.states == %{
+             dispatch: ["Todo"],
+             in_progress: ["Working"],
+             resume: [],
+             merging: [],
+             hold: [],
+             terminal: ["Done"]
+           }
 
     assert {:ok, minimal_model_cfg} =
              Config.from_workflow(

@@ -6,7 +6,7 @@ defmodule SymphonyT3.Config do
   @default_status_field "Status"
   @default_endpoint "https://api.github.com/graphql"
   @default_max_concurrent_agents 1
-  @state_categories [:dispatch, :in_progress, :resume, :hold, :terminal]
+  @state_categories [:dispatch, :in_progress, :resume, :merging, :hold, :terminal]
   @allowed_t3_keys [
     "repository",
     "project_id",
@@ -24,7 +24,7 @@ defmodule SymphonyT3.Config do
     "workers",
     "states"
   ]
-  @allowed_state_keys ["dispatch", "in_progress", "resume", "hold", "terminal"]
+  @allowed_state_keys ["dispatch", "in_progress", "resume", "merging", "hold", "terminal"]
   @allowed_model_selection_keys ["model", "provider", "instance_id", "instanceId", "options"]
   @allowed_worker_keys [
     "id",
@@ -37,7 +37,7 @@ defmodule SymphonyT3.Config do
     "workflow_path"
   ]
 
-  @type role :: :dispatch | :in_progress | :resume | :hold | :terminal
+  @type role :: :dispatch | :in_progress | :resume | :merging | :hold | :terminal
 
   @type worker :: %{
           id: String.t(),
@@ -53,6 +53,7 @@ defmodule SymphonyT3.Config do
           dispatch: [String.t()],
           in_progress: [String.t()],
           resume: [String.t()],
+          merging: [String.t()],
           hold: [String.t()],
           terminal: [String.t()]
         }

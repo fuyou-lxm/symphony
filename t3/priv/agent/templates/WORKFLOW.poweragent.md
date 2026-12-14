@@ -25,6 +25,8 @@ t3:
       - In Progress
     resume:
       - Rework
+    # Opt in only after the repository defines its Merging contract and candidate guard.
+    # merging: [Merging]
     hold:
       - In Review
       - Test
@@ -50,6 +52,7 @@ CONTEXT
 - State ownership split:
   - `Backlog -> Todo`: Human on Project board.
   - `Todo / Rework -> In Progress`, `In Progress -> In Review`, `In Progress -> Blocked` (when blocked on an unmerged prerequisite, missing external environment/access, or human decision), and `In Review -> Test` (after human approval and merge verification): Run (Lead) via `symphony-t3 issue status`. Automated transitions stop at `Test`.
+  - With `t3.states.merging: [Merging]` enabled, the Human moves `In Review -> Merging` on the board. The original Lead keeps `Merging` during guarded merge execution, then advances to `Test` only after verifying the merge. The legacy `In Review -> Test` path does not apply in this mode.
   - `Blocked -> Rework`, `Test -> Done`, and closing the GitHub Issue: Human only (`Test` stays in `hold` waiting for human testing; once the Human moves the issue to `Done` or closes it, Symphony archives this thread).
 
 ### Issue Description
@@ -68,12 +71,13 @@ CONTEXT
    ```bash
    /abs/path/to/symphony-t3 --workflow /abs/path/to/WORKFLOW.md issue status "{{ issue.identifier }}" --from "In Progress" --to "In Review"
    ```
-4. After human approval and merge verification (following PowerAgent's no-local-Dispatcher fallback when `dispatcher` is not configured in `machine-profile.md`), advance `In Review -> Test` via `symphony-t3 issue status`, update the Workpad with test handoff details, and stop. Automated status transitions stop at `Test`; do NOT advance `Test -> Done` or close the GitHub Issue.
+4. If Merging is enabled, wait in `In Review` for the Human to move the board to `Merging`. Follow the repository `WORKFLOW.md` Merging contract and its exact-candidate helper and guard. Bind explicit human authorization to the current PR, base, head SHA, and exact `status_updated_at` approval cycle. The board state and a scheduler wake-up do not grant approval. Do not modify the candidate in Merging or grant approval yourself. Use `power-land` only when authorized and eligible. Reconcile an unknown merge outcome without retrying. Only a verified merge advances `Merging -> Test`. Changed source or manual feedback returns to `In Review` or `Rework` as the contract requires. Never advance to `Done`.
+5. If Merging is disabled, after human approval and merge verification (following PowerAgent's no-local-Dispatcher fallback when `dispatcher` is not configured in `machine-profile.md`), advance `In Review -> Test` via `symphony-t3 issue status`, update the Workpad with test handoff details, and stop. Automated status transitions stop at `Test`; do NOT advance `Test -> Done` or close the GitHub Issue.
 
 DONE WHEN
 - `{{ issue.identifier }}` was claimed into `In Progress` via `symphony-t3 issue status` before editing code.
 - Implementation, automated verification, and pull request checks required by `.agents/skills/lead/SKILL.md` pass.
-- Project `Status` is transitioned to `In Review` via `symphony-t3 issue status` (and after human approval and merge verification, advanced to `Test` with test handoff in Workpad; automated transitions stop at `Test`).
+- Project `Status` is transitioned to `In Review` via `symphony-t3 issue status` (and after human approval and merge verification, advanced from `Merging` when enabled, otherwise `In Review`, to `Test` with test handoff in Workpad; automated transitions stop at `Test`).
 
 DO NOT
 - Do NOT run `gh project item-edit` or mutate GitHub Project V2 fields directly; always use `symphony-t3 issue status`.
