@@ -14,7 +14,7 @@ Read the `technical-writing` and `unslop` skills before drafting the issue body.
 Choose one mode from the user request and thread state before drafting:
 
 - **提单 (New work for later dispatch).** Use this mode when the user asks for `提单`, or when the thread only investigated a problem without code changes. Draft the body with **Template A**. Set `--status Todo` when the work is ready, or `--status Backlog` when information or a decision is missing. Link the issue with `link_issue`. Do not rename the thread or add it to the `Symphony` group.
-- **补单 (Lightweight backfill, default after implementation).** Use this mode when the user asks for `补单`, or runs `$symphony-issue` after already writing code or opening a pull request in this thread. Draft the body with **Template B**. Set `--status "In Review"` for review, `--status "Test"` after merge, or `--status "Done"` if already verified. **Never set `--status Todo` in `补单` mode**, and always create via `symphony-t3 issue create` (not raw `create_issue` or `gh issue create`) so the board status is set atomically. Include label `triage:follow-up`, link the issue with `link_issue`, and return the completion handoff below. Do not rename the thread or add it to the `Symphony` group unless the user explicitly asks for `托管`.
+- **补单 (Lightweight backfill, default after implementation).** Use this mode when the user asks for `补单`, or runs `$symphony-issue` after already writing code or opening a pull request in this thread. Draft the body with **Template B**. Set `--status "In Review"` (or `--status "Test"` only when `states.merging` is disabled and the pull request is already merged; `Done` and `Merging` are human-only on the Project board and rejected by `issue create` / `issue enroll`). **Never set `--status Todo` in `补单` mode**, and always create via `symphony-t3 issue create` (not raw `create_issue` or `gh issue create`) so the board status is set atomically. Include label `triage:follow-up`, link the issue with `link_issue`, and return the completion handoff below. Do not rename the thread or add it to the `Symphony` group unless the user explicitly asks for `托管`.
 - **补单 + 托管 (Optional Symphony management).** Run the extra management steps at the end only when the user explicitly says `托管` (for example `$symphony-issue 托管` or `$symphony-issue 补单 托管`). That tells Symphony to resume this thread on `Rework` and archive it on `Done` or issue close.
 
 ## Locate the CLI and workflow
@@ -63,7 +63,7 @@ List verified source paths, symbols, and minimal redacted logs. Mark unverified 
 3. Verification command: `<exact command>`
 ```
 
-### Template B (补单: `In Review`, `Test`, or `Done`, with `triage:follow-up`)
+### Template B (补单: `In Review`, or `Test` when `Merging` is disabled, with `triage:follow-up`)
 
 ```markdown
 ## 问题与背景
@@ -123,7 +123,7 @@ Skip this section unless the user explicitly requested `托管`:
 5. Add this thread to the `Symphony` group:
    `t3_thread_group(action: "group", group: {id: "<group-id>", name: "Symphony"})`
 
-After these steps, Symphony recognizes this thread on the next tick, resumes it on `Rework`, and archives it on `Done` or issue close.
+After these steps, Symphony recognizes this thread on the next tick, resumes it on `Rework`, and archives it on `Done` or issue close. If the repository also enables `states.merging` (`~/.config/poweragent-merging/merging.json`) and this PR should merge via the `Merging` column, initialize the issue's Workpad via `node scripts/t3-workpad.mjs` (starting with `## Workpad` and `[T3 会话](<link>)` from `t3_thread_list`), transition `In Review -> In Progress` (wait at least 2 seconds) `-> In Review`, run `merging_guard.py --prepare`, and persist the returned `marker` line (unindented on its own line) back to the Workpad with `node scripts/t3-workpad.mjs write` before moving to `Merging`.
 
 ## Return a completion handoff in T3
 
@@ -131,7 +131,7 @@ After filing, reply in the current T3 thread with a short summary so the operato
 
 - **提单**: Report the new issue reference and URL, the Project `Status`, the applied labels and assignee, and confirm that `link_issue` ran without adding the thread to the `Symphony` group.
 - **补单**: Report these items in order:
-  1. Issue reference, URL, and current Project `Status` (such as `In Review`, `Test`, or `Done`).
+  1. Issue reference, URL, and current Project `Status` (such as `In Review`, or `Test` when `Merging` is disabled).
   2. Pull request URL (if created), branch name, and head commit SHA.
   3. Verification results and any unverified scenarios.
   4. Next human gate (review, merge, post-merge verification, or none if done).

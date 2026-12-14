@@ -123,7 +123,7 @@ defmodule SymphonyT3.AssetsTest do
     assert config.states.dispatch == ["Todo"]
     assert config.states.in_progress == ["In Progress"]
     assert config.states.resume == ["Rework"]
-    assert config.states.hold == ["In Review", "Test", "Blocked"]
+    assert config.states.hold == ["In Review", "Test"]
     assert config.states.terminal == ["Done"]
 
     issue = %{
@@ -152,7 +152,37 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(rendered, ".agents/skills/lead/SKILL.md")
     assert String.contains?(rendered, "https://github.com/fuyou-lxm/PowerAgent/issues/9")
     assert String.contains?(rendered, "Backlog -> Todo")
-    assert String.contains?(rendered, "In Review -> Test")
+
+    assert String.contains?(
+             rendered,
+             "`Backlog`, `Todo`, `In Progress`, `In Review`, `Merging`, `Test`, `Rework`, `Done`"
+           )
+
+    assert String.contains?(rendered, "In Review -> In Progress")
+    assert String.contains?(rendered, "Initial delivery (`Todo -> In Review`) allows 4 rounds")
+    assert String.contains?(rendered, "`origin/master` merge-conflict sync allows 2 independent rounds")
+    assert String.contains?(rendered, "Each post-merge regression (`Test -> Rework`) allows 3 rounds")
+    assert String.contains?(rendered, "hard cap of 10 rounds")
+    assert String.contains?(rendered, "when they leave no business code changes")
+    assert String.contains?(rendered, "2 consecutive infrastructure interruptions")
+    assert String.contains?(rendered, "stage or total round limit")
+    assert String.contains?(rendered, "verification passes and review reports `0 P1`")
+    assert String.contains?(rendered, "Do not add rounds solely for `P2/P3`")
+    assert String.contains?(rendered, "After 2 review repair rounds")
+    assert String.contains?(rendered, "first use `power-deliver`")
+    assert String.contains?(rendered, "[REVIEW-DISPUTE]")
+    assert String.contains?(rendered, "Then pause in `In Review` for human resolution")
+
+    assert String.contains?(
+             rendered,
+             "Do not prepare a merge candidate or write a `t3-merging:v1` marker until the dispute is resolved"
+           )
+
+    assert String.contains?(rendered, "eligible ready PR with no unresolved review dispute")
+    assert String.contains?(rendered, ~s(guarded `--from "In Review"`))
+    assert String.contains?(rendered, "target repository's `TEAM.md` and Lead skill")
+    refute rendered =~ ~r/\bsix[- ]round/
+    assert String.contains?(rendered, "BLOCKED")
     assert String.contains?(rendered, "Automated transitions stop at `Test`")
     assert String.contains?(rendered, "Do NOT transition any issue to `Done`")
     assert String.contains?(rendered, "Test -> Done")

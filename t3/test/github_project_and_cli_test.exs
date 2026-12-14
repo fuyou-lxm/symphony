@@ -34,31 +34,53 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     end
 
     defp handle(query, vars, state) do
-      cond do
-        String.contains?(query, "T3ProjectFields") ->
-          {handle_project_fields(vars, state), state}
-
-        String.contains?(query, "T3ProjectItems") ->
-          {handle_project_items(vars, state), state}
-
-        String.contains?(query, "T3GetIssue") ->
-          {handle_get_issue(vars, state), state}
-
-        String.contains?(query, "T3RepoCreateMetadata") ->
-          {handle_repo_metadata(vars, state), state}
-
-        String.contains?(query, "T3UserByLogin") ->
-          {handle_user_by_login(vars, state), state}
-
-        String.contains?(query, "T3CreateIssue") ->
-          handle_create_issue(vars, state)
-
-        String.contains?(query, "T3AddProjectItem") ->
-          handle_add_project_item(vars, state)
-
-        String.contains?(query, "T3UpdateStatus") ->
-          handle_update_status(vars, state)
+      if String.contains?(query, "mutation") do
+        handle_mutation(query, vars, state)
+      else
+        {handle_query(query, vars, state), state}
       end
+    end
+
+    defp handle_query(query, vars, state) do
+      cond do
+        String.contains?(query, "T3ProjectFields") -> handle_project_fields(vars, state)
+        String.contains?(query, "T3ProjectItems") -> handle_project_items(vars, state)
+        String.contains?(query, "T3GetIssue") -> handle_get_issue(vars, state)
+        String.contains?(query, "T3IssueStatusTimelines") -> handle_issue_status_timelines(vars, state)
+        String.contains?(query, "T3RepoCreateMetadata") -> handle_repo_metadata(vars, state)
+        String.contains?(query, "T3UserByLogin") -> handle_user_by_login(vars, state)
+      end
+    end
+
+    defp handle_mutation(query, vars, state) do
+      cond do
+        String.contains?(query, "T3CreateIssue") -> handle_create_issue(vars, state)
+        String.contains?(query, "T3AddProjectItem") -> handle_add_project_item(vars, state)
+        String.contains?(query, "T3UpdateStatus") -> handle_update_status(vars, state)
+      end
+    end
+
+    defp handle_issue_status_timelines(vars, state) do
+      by_id =
+        state.items
+        |> Enum.map(&Map.get(&1, "content"))
+        |> Enum.filter(&(is_map(&1) and is_binary(&1["id"])))
+        |> Map.new(&{&1["id"], &1})
+
+      nodes =
+        vars["ids"]
+        |> List.wrap()
+        |> Enum.map(fn id ->
+          case Map.get(by_id, id) do
+            nil ->
+              nil
+
+            issue_node ->
+              %{"id" => id, "timelineItems" => Map.get(issue_node, "timelineItems", %{"nodes" => []})}
+          end
+        end)
+
+      {200, %{"data" => %{"nodes" => [nil | nodes]}}}
     end
 
     defp handle_repo_metadata(vars, state) do
@@ -689,14 +711,310 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
              GitHubProject.set_status(ctx.config, "Acme/PowerAgent#10", "In Review", "Test")
   end
 
-  test "Merging can leave for Test, In Review or Rework but never Done", ctx do
+  test "enabled Merging prevents enroll from changing any attached issue with a status and blocks terminal initial statuses",
+       ctx do
+    File.write!(
+      ctx.workflow_path,
+      String.replace(File.read!(ctx.workflow_path), "resume: [Rework]", "resume: [Rework]\n    merging: [Merging]")
+    )
+
+    for current <- ["In Review", " in REVIEW ", "Test", "Merging", "In Progress", "Todo", "Rework"],
+        target <- ["Todo", " Rework ", "Done", "in progress", "Backlog"] do
+      if String.downcase(String.trim(current)) != String.downcase(String.trim(target)) do
+        item = project_item("PVTI_10", 10, current)
+        Agent.update(ctx.agent, &%{&1 | items: [item], queries: [], mutations: []})
+
+        assert {:error, :transition_not_allowed, _, _} =
+                 CLI.evaluate([
+                   "--workflow",
+                   ctx.workflow_path,
+                   "issue",
+                   "enroll",
+                   "Acme/PowerAgent#10",
+                   "--status",
+                   target
+                 ])
+
+        assert Agent.get(ctx.agent, & &1.items) == [item]
+        assert Agent.get(ctx.agent, & &1.mutations) == []
+        refute Agent.get(ctx.agent, &Enum.any?(&1.queries, fn {query, _} -> String.contains?(query, "mutation") end))
+      end
+    end
+
+    assert {:error, :transition_not_allowed, _, %{role: :terminal}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "create",
+               "--title",
+               "No auto Done",
+               "--body",
+               "Body",
+               "--status",
+               "Done"
+             ])
+
+    Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, " in REVIEW ")], mutations: []})
+
+    assert {:ok, %{status: " in REVIEW ", enrolled: false}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "enroll",
+               "Acme/PowerAgent#10",
+               "--status",
+               " in review "
+             ])
+
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+
+    assert {:ok, %{to: "In Progress", changed: true}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "status",
+               "Acme/PowerAgent#10",
+               "--from",
+               " in review ",
+               "--to",
+               "In Progress"
+             ])
+  end
+
+  test "disabled Merging preserves non-terminal enroll exits from In Review while blocking Done", ctx do
+    for target <- ["Todo", "Rework", "In Progress", "Test"] do
+      Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, "In Review")], mutations: []})
+
+      assert {:ok, %{status: ^target, enrolled: false}} =
+               GitHubProject.enroll_issue(ctx.config, "Acme/PowerAgent#10", target)
+
+      assert length(Agent.get(ctx.agent, & &1.mutations)) == 1
+    end
+
+    Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, "In Review")], mutations: []})
+
+    assert {:error, :transition_not_allowed, _, %{role: :terminal}} =
+             GitHubProject.enroll_issue(ctx.config, "Acme/PowerAgent#10", "Done")
+
+    assert {:error, :transition_not_allowed, _, %{role: :terminal}} =
+             GitHubProject.create_issue(ctx.config, %{title: "No auto Done", body: "Body", status: "Done"})
+
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "enabled Merging preserves nil-status attached recovery and unattached enrollment", ctx do
+    config = %{ctx.config | states: Map.put(ctx.config.states, :merging, ["Merging"])}
+
+    nil_status_item = Map.put(project_item("PVTI_10", 10, "In Progress"), "fieldValueByName", nil)
+    Agent.update(ctx.agent, &%{&1 | items: [nil_status_item], mutations: []})
+
+    assert {:ok, %{status: "In Progress", enrolled: false}} =
+             GitHubProject.enroll_issue(config, "Acme/PowerAgent#10", "In Progress")
+
+    issue = FakeGitHubServer.issue_content(99, "Acme/PowerAgent", "OPEN", "Unattached", false)
+    Agent.update(ctx.agent, &%{&1 | extra_repo_issues: %{99 => {issue, []}}})
+
+    assert {:ok, %{status: "Rework", enrolled: true}} =
+             GitHubProject.enroll_issue(config, "Acme/PowerAgent#99", "Rework")
+  end
+
+  test "Merging doctor requires its board option and human replies restore In Progress with a guarded from", ctx do
     config = %{
       ctx.config
       | states: Map.put(ctx.config.states, :merging, ["Merging"]),
         state_roles: Map.put(ctx.config.state_roles, "merging", {:merging, "Merging"})
     }
 
-    for target <- ["Test", "In Review", "Rework"] do
+    assert {:error, :ambiguous_binding, _, %{missing_states: ["Merging"]}} = GitHubProject.doctor(config)
+
+    for target <- ["Todo", "Rework"] do
+      assert {:error, :transition_not_allowed, _, %{required_to_role: :in_progress}} =
+               GitHubProject.set_status(config, "Acme/PowerAgent#10", "In Review", target)
+    end
+
+    for target <- ["Todo", "Rework", "In Progress"] do
+      assert {:error, :transition_not_allowed, _, %{required_to_role: :hold}} =
+               GitHubProject.set_status(config, "Acme/PowerAgent#10", "Merging", target)
+    end
+
+    Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, "Test")]})
+    assert {:ok, %{changed: false}} = GitHubProject.set_status(config, "Acme/PowerAgent#10", "Test", "Test")
+
+    Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, "In Review")]})
+    assert {:ok, %{changed: false}} = GitHubProject.set_status(config, "Acme/PowerAgent#10", "In Review", "In Review")
+
+    assert {:ok, %{changed: true, to: "In Progress"}} =
+             GitHubProject.set_status(config, "Acme/PowerAgent#10", "In Review", "In Progress")
+
+    assert {:ok, %{changed: false}} =
+             GitHubProject.set_status(config, "Acme/PowerAgent#10", "In Review", "In Progress")
+
+    Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, "Rework")]})
+
+    assert {:error, :state_conflict, _, _} =
+             GitHubProject.set_status(config, "Acme/PowerAgent#10", "In Review", "In Progress")
+  end
+
+  test "opt-in timeline evidence batches active hold issues, tolerates 15s lag and initial empty previousStatus", ctx do
+    config = %{
+      ctx.config
+      | states: Map.put(ctx.config.states, :merging, ["Merging"]),
+        state_roles: Map.put(ctx.config.state_roles, "merging", {:merging, "Merging"})
+    }
+
+    event = %{
+      "id" => "PVTSCE_current",
+      "project" => %{"id" => "PVT_1"},
+      "previousStatus" => "In Progress",
+      "status" => "In Review",
+      "createdAt" => "2026-12-14T09:59:57Z"
+    }
+
+    older = %{
+      event
+      | "id" => "PVTSCE_old",
+        "previousStatus" => nil,
+        "status" => "Human Review",
+        "createdAt" => "2026-12-14T09:00:00Z"
+    }
+
+    foreign = %{event | "project" => %{"id" => "PVT_other"}, "createdAt" => "2026-12-14T10:00:00Z"}
+    item = project_item("PVTI_10", 10, "In Review", status_updated_at: "2026-12-14T09:59:54Z", assignees: ["fuyou-lxm"])
+
+    todo_item =
+      project_item("PVTI_11", 11, "Todo", status_updated_at: "2026-12-14T09:59:54Z", assignees: ["fuyou-lxm"])
+      |> put_in(["content", "timelineItems"], %{
+        "nodes" => [%{event | "status" => "Todo", "previousStatus" => "Merging"}]
+      })
+
+    rework_item =
+      project_item("PVTI_12", 12, "Rework", status_updated_at: "2026-12-14T09:59:54Z", assignees: ["fuyou-lxm"])
+      |> put_in(["content", "timelineItems"], %{
+        "nodes" => [%{event | "status" => "Rework", "previousStatus" => "Merging"}]
+      })
+
+    test_item =
+      project_item("PVTI_13", 13, "Test", status_updated_at: "2026-12-14T09:59:54Z", assignees: ["other"])
+
+    backlog_item =
+      project_item("PVTI_14", 14, "Backlog", status_updated_at: "2026-12-14T09:59:54Z", assignees: ["other"])
+      |> put_in(["content", "timelineItems"], %{
+        "nodes" => [%{event | "status" => "Backlog", "previousStatus" => "Merging"}]
+      })
+
+    Agent.update(
+      ctx.agent,
+      &%{
+        &1
+        | items: [
+            put_in(item, ["content", "timelineItems"], %{"nodes" => [foreign, older, event]}),
+            todo_item,
+            rework_item,
+            test_item,
+            backlog_item
+          ],
+          queries: []
+      }
+    )
+
+    scoped_config = %{config | assignees: ["fuyou-lxm"]}
+
+    assert {:ok,
+            [
+              %{number: 10, status_transition: %{id: "PVTSCE_current", previous_status: "In Progress"}},
+              %{number: 11, status_transition: %{previous_status: "Merging", status: "Todo"}},
+              %{number: 12, status_transition: %{previous_status: "Merging", status: "Rework"}},
+              %{number: 13, status_transition: nil},
+              %{number: 14, status_transition: %{previous_status: "Merging", status: "Backlog"}}
+            ]} = GitHubProject.list_issues(scoped_config)
+
+    refute Enum.any?(Agent.get(ctx.agent, & &1.queries), fn {query, _} ->
+             query =~ "T3ProjectItems" and query =~ "timelineItems"
+           end)
+
+    assert Enum.any?(Agent.get(ctx.agent, & &1.queries), fn {query, vars} ->
+             query =~ "T3IssueStatusTimelines" and vars["ids"] == ["I_10", "I_11", "I_12", "I_14"]
+           end)
+
+    assert {:ok, %{status_transition: %{id: "PVTSCE_current"}}} = GitHubProject.get_issue(config, "Acme/PowerAgent#10")
+
+    initial_review = %{event | "previousStatus" => "", "createdAt" => "2026-12-14T10:00:09Z"}
+
+    Agent.update(
+      ctx.agent,
+      &%{&1 | items: [put_in(item, ["content", "timelineItems"], %{"nodes" => [initial_review]})]}
+    )
+
+    assert {:ok, [%{status_transition: %{previous_status: ""}}]} = GitHubProject.list_issues(config)
+
+    withdrawal = %{event | "previousStatus" => "Merging"}
+    Agent.update(ctx.agent, &%{&1 | items: [put_in(item, ["content", "timelineItems"], %{"nodes" => [withdrawal]})]})
+    assert {:ok, [%{status_transition: %{previous_status: "Merging"}}]} = GitHubProject.list_issues(config)
+
+    many_items =
+      for num <- 1..27 do
+        ev = %{event | "id" => "EV_#{num}"}
+
+        project_item("PVTI_#{num}", num, "In Review", status_updated_at: "2026-12-14T09:59:54Z")
+        |> put_in(["content", "timelineItems"], %{"nodes" => [ev]})
+      end
+
+    Agent.update(ctx.agent, &%{&1 | items: many_items, queries: []})
+    assert {:ok, hydrated_many} = GitHubProject.list_issues(config)
+    assert length(hydrated_many) == 27
+    assert Enum.all?(hydrated_many, &(not is_nil(&1.status_transition)))
+
+    timeline_batches =
+      Agent.get(ctx.agent, & &1.queries)
+      |> Enum.filter(fn {query, _} -> query =~ "T3IssueStatusTimelines" end)
+
+    assert length(timeline_batches) == 2
+
+    for events <- [
+          [],
+          [older],
+          [foreign],
+          [event, %{event | "project" => nil}],
+          [event, nil],
+          [event, %{event | "id" => "duplicate"}],
+          [%{event | "createdAt" => "bad"}],
+          [%{event | "createdAt" => nil}],
+          [%{event | "status" => "Human Review"}],
+          [event, %{event | "status" => "Merging", "createdAt" => "2026-12-14T09:59:58Z"}],
+          [%{event | "previousStatus" => nil}],
+          [%{event | "previousStatus" => "  "}],
+          [%{event | "id" => nil}],
+          [%{event | "id" => ""}],
+          [%{event | "createdAt" => "2026-12-14T09:59:53Z"}],
+          [%{event | "createdAt" => "2026-12-14T10:00:10Z"}]
+        ] do
+      Agent.update(ctx.agent, &%{&1 | items: [put_in(item, ["content", "timelineItems"], %{"nodes" => events})]})
+      assert {:ok, [%{status_transition: nil}]} = GitHubProject.list_issues(config)
+    end
+
+    Agent.update(
+      ctx.agent,
+      &%{&1 | items: [project_item("PVTI_10", 10, "In Review", status_updated_at: nil)], queries: []}
+    )
+
+    assert {:ok, [%{status_transition: nil}]} = GitHubProject.list_issues(config)
+    Agent.update(ctx.agent, &%{&1 | queries: []})
+    assert {:ok, [_]} = GitHubProject.list_issues(ctx.config)
+    assert {:ok, _} = GitHubProject.get_issue(ctx.config, "Acme/PowerAgent#10")
+    assert Enum.all?(Agent.get(ctx.agent, & &1.queries), fn {query, _} -> not (query =~ "timelineItems") end)
+  end
+
+  test "Merging can leave only for Test or In Review through CLI, never Rework or Done", ctx do
+    config = %{
+      ctx.config
+      | states: Map.put(ctx.config.states, :merging, ["Merging"]),
+        state_roles: Map.put(ctx.config.state_roles, "merging", {:merging, "Merging"})
+    }
+
+    for target <- ["Test", "In Review"] do
       Agent.update(ctx.agent, fn state ->
         %{state | items: [project_item("PVTI_10", 10, "Merging")]}
       end)
@@ -704,6 +1022,20 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       assert {:ok, %{to: ^target, changed: true}} =
                GitHubProject.set_status(config, "Acme/PowerAgent#10", "Merging", target)
     end
+
+    for target <- ["Rework", "Todo", "In Progress"] do
+      assert {:error, :transition_not_allowed, _, %{required_to_role: :hold}} =
+               GitHubProject.set_status(config, "Acme/PowerAgent#10", "Merging", target)
+    end
+
+    transitional = %{
+      config
+      | states: Map.put(config.states, :hold, ["In Review", "Test", "Blocked"]),
+        state_roles: Map.put(config.state_roles, "blocked", {:hold, "Blocked"})
+    }
+
+    assert {:error, :transition_not_allowed, _, %{required_to_role: :hold}} =
+             GitHubProject.set_status(transitional, "Acme/PowerAgent#10", "Merging", "Blocked")
 
     assert {:error, :transition_not_allowed, _, %{role: :terminal}} =
              GitHubProject.set_status(config, "Acme/PowerAgent#10", "Merging", "Done")
@@ -1292,8 +1624,8 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     # Enroll readback mismatch and ambiguous duplicate project items
     Agent.update(ctx.agent, &%{&1 | skip_mutation_apply: true})
 
-    assert {:error, :readback_mismatch, _, %{expected: "Done", actual: "Test"}} =
-             GitHubProject.enroll_issue(ctx.config, "Acme/PowerAgent#229", "Done")
+    assert {:error, :readback_mismatch, _, %{expected: "In Review", actual: "Test"}} =
+             GitHubProject.enroll_issue(ctx.config, "Acme/PowerAgent#229", "In Review")
 
     Agent.update(ctx.agent, fn s ->
       ambiguous_items = [

@@ -167,6 +167,13 @@ const server = createServer((req, res) => {
         };
         payload = { data: { repository: { issue: node } } };
       }
+    } else if (query.includes('T3IssueStatusTimelines')) {
+      const nodes = (variables.ids ?? []).map((id) => {
+        const entry = Array.from(issuesState.values()).find((e) => e.id === id);
+        if (!entry) return null;
+        return { id, timelineItems: { nodes: entry.timelineEvents ?? [] } };
+      });
+      payload = { data: { nodes } };
     } else if (query.includes('T3RepoCreateMetadata')) {
       payload = {
         data: {
@@ -985,11 +992,16 @@ Work on {{ issue.identifier }}
   for (const args of [
     ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'In Review', '--to', 'Merging'],
     ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Merging', '--to', 'Merging'],
+    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Merging', '--to', 'Rework'],
+    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Merging', '--to', 'In Progress'],
     ['issue', 'enroll', 'Acme/PowerAgent#77', '--status', ' merging '],
     ['issue', 'create', '--title', 'Must not create', '--body', 'Synthetic', '--status', 'MERGING'],
     ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'In Review', '--to', ' test '],
     ['issue', 'enroll', 'Acme/PowerAgent#77', '--status', 'TEST'],
     ['issue', 'create', '--title', 'Must not bypass', '--body', 'Synthetic', '--status', 'Test'],
+    ['issue', 'enroll', 'Acme/PowerAgent#77', '--status', 'Done'],
+    ['issue', 'create', '--title', 'Must not bypass Done', '--body', 'Synthetic', '--status', 'Done'],
+    ['issue', 'enroll', 'Acme/PowerAgent#10', '--status', 'Todo'],
   ]) {
     const denied = await runCli(['--workflow', mergingWorkflowPath, ...args]);
     assert.equal(denied.code, 5);

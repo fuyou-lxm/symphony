@@ -8,6 +8,44 @@ defmodule SymphonyT3.GitHubProject do
   alias SymphonyT3.Core
   alias SymphonyT3.IssueRef
 
+  @max_status_event_lag_ms 15_000
+  @status_timeline_batch_size 25
+
+  @status_timeline_fields """
+  timelineItems(last: 5, itemTypes: [PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]) {
+    nodes {
+      ... on ProjectV2ItemStatusChangedEvent {
+        id
+        project { id }
+        createdAt
+        status
+        previousStatus
+      }
+    }
+  }
+  """
+
+  @issue_status_timelines_query """
+  query T3IssueStatusTimelines($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on Issue {
+        id
+        timelineItems(last: 5, itemTypes: [PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]) {
+          nodes {
+            ... on ProjectV2ItemStatusChangedEvent {
+              id
+              project { id }
+              createdAt
+              status
+              previousStatus
+            }
+          }
+        }
+      }
+    }
+  }
+  """
+
   @project_fields_query """
   query T3ProjectFields($projectId: ID!, $after: String) {
     node(id: $projectId) {
@@ -122,6 +160,7 @@ defmodule SymphonyT3.GitHubProject do
         url
         state
         stateReason
+        __T3_STATUS_TIMELINE__
         createdAt
         updatedAt
         repository {
@@ -296,7 +335,9 @@ defmodule SymphonyT3.GitHubProject do
          {:ok, field} <- resolve_status_field(config, token),
          {:ok, items} <- fetch_project_items(config, token, field["name"], nil, []),
          {:ok, issues} <- normalize_project_items(items, config, field) do
-      {:ok, filter_and_sort_issues(issues, open_only, statuses)}
+      issues
+      |> filter_and_sort_issues(open_only, statuses)
+      |> hydrate_status_transitions(config, token)
     end
   end
 
@@ -487,7 +528,7 @@ defmodule SymphonyT3.GitHubProject do
   end
 
   defp all_configured_states(%Config{states: states}) do
-    [:dispatch, :in_progress, :resume, :hold, :terminal]
+    [:dispatch, :in_progress, :resume, :merging, :hold, :terminal]
     |> Enum.flat_map(&Map.fetch!(states, &1))
   end
 
@@ -594,6 +635,7 @@ defmodule SymphonyT3.GitHubProject do
       url: issue_node["url"],
       state: status_name,
       status_updated_at: status_updated_at,
+      status_transition: status_transition(issue_node, config, status_name, status_updated_at),
       issue_state: issue_node["state"],
       state_reason: issue_node["stateReason"],
       assignees: extract_assignees(issue_node),
@@ -603,6 +645,96 @@ defmodule SymphonyT3.GitHubProject do
       created_at: issue_node["createdAt"],
       updated_at: issue_node["updatedAt"]
     }
+  end
+
+  defp hydrate_status_transitions(issues, %{states: %{merging: []}}, _token), do: {:ok, issues}
+
+  defp hydrate_status_transitions(issues, config, token) do
+    target_ids =
+      issues
+      |> Enum.filter(&needs_status_timeline?(&1, config))
+      |> Enum.map(& &1.id)
+
+    with {:ok, timeline_by_id} <- fetch_status_timeline_batches(target_ids, config, token, %{}) do
+      {:ok, Enum.map(issues, &apply_timeline_node(&1, timeline_by_id, config))}
+    end
+  end
+
+  defp apply_timeline_node(issue, timeline_by_id, config) do
+    case Map.fetch(timeline_by_id, issue.id) do
+      {:ok, node} -> %{issue | status_transition: status_transition(node, config, issue.state, issue.status_updated_at)}
+      :error -> issue
+    end
+  end
+
+  defp needs_status_timeline?(issue, config) do
+    issue.issue_state == "OPEN" and is_binary(issue.id) and is_binary(issue.state) and
+      not same_name?(issue.state, "Test") and
+      not match?({:ok, {:terminal, _}}, Config.state_role(config, issue.state))
+  end
+
+  defp fetch_status_timeline_batches([], _config, _token, acc), do: {:ok, acc}
+
+  defp fetch_status_timeline_batches(ids, config, token, acc) do
+    {batch, rest} = Enum.split(ids, @status_timeline_batch_size)
+
+    with {:ok, data} <- run_graphql(config, token, @issue_status_timelines_query, %{ids: batch}) do
+      merged =
+        data
+        |> Map.get("nodes")
+        |> List.wrap()
+        |> Enum.reduce(acc, &collect_timeline_node/2)
+
+      fetch_status_timeline_batches(rest, config, token, merged)
+    end
+  end
+
+  defp collect_timeline_node(%{"id" => id} = node, acc) when is_binary(id), do: Map.put(acc, id, node)
+  defp collect_timeline_node(_, acc), do: acc
+
+  defp status_timeline_query(query, config) do
+    fields = if config.states.merging == [], do: "", else: @status_timeline_fields
+    String.replace(query, "__T3_STATUS_TIMELINE__", fields)
+  end
+
+  defp status_transition(_node, %{states: %{merging: []}}, _status, _updated_at), do: nil
+
+  defp status_transition(node, config, status, updated_at) do
+    observed = node |> get_in(["timelineItems", "nodes"]) |> List.wrap()
+
+    events =
+      observed
+      |> Enum.filter(&(is_map(&1) and get_in(&1, ["project", "id"]) == config.project_id))
+
+    with {:ok, field_time, _} <- DateTime.from_iso8601(updated_at || ""),
+         false <- Enum.any?(observed, &(not match?(%{"project" => %{"id" => id}} when is_binary(id), &1))),
+         false <- Enum.any?(events, &(not valid_status_event?(&1))),
+         [latest | rest] <- Enum.sort_by(events, & &1["createdAt"], :desc),
+         false <- Enum.any?(rest, &(&1["createdAt"] == latest["createdAt"])),
+         true <- same_name?(latest["status"], status),
+         true <- valid_event_id?(latest["id"]) and valid_previous_status?(latest["previousStatus"]),
+         {:ok, event_time, _} <- DateTime.from_iso8601(latest["createdAt"]),
+         true <- DateTime.diff(event_time, field_time, :millisecond) in 0..@max_status_event_lag_ms do
+      %{
+        id: latest["id"],
+        previous_status: latest["previousStatus"],
+        status: latest["status"],
+        created_at: latest["createdAt"]
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp valid_event_id?(id) when is_binary(id), do: String.trim(id) != ""
+  defp valid_event_id?(_), do: false
+
+  defp valid_previous_status?(""), do: true
+  defp valid_previous_status?(prev) when is_binary(prev), do: String.trim(prev) != ""
+  defp valid_previous_status?(_), do: false
+
+  defp valid_status_event?(event) do
+    is_binary(event["createdAt"]) and match?({:ok, _, _}, DateTime.from_iso8601(event["createdAt"]))
   end
 
   defp extract_blocked_by(issue_node) do
@@ -670,7 +802,7 @@ defmodule SymphonyT3.GitHubProject do
       after: cursor
     }
 
-    with {:ok, data} <- run_graphql(config, token, @get_issue_query, vars) do
+    with {:ok, data} <- run_graphql(config, token, status_timeline_query(@get_issue_query, config), vars) do
       extract_issue_items_page(config, token, parsed, status_field_name, data, acc)
     end
   end
@@ -715,7 +847,9 @@ defmodule SymphonyT3.GitHubProject do
   defp validate_transition_states(config, from, to) do
     with {:ok, {from_role, canonical_from}} <- Config.state_role(config, from),
          {:ok, {to_role, canonical_to}} <- Config.state_role(config, to),
-         :ok <- ensure_test_entry(config, from_role, canonical_to) do
+         :ok <- ensure_test_entry(config, from_role, canonical_from, canonical_to),
+         :ok <- ensure_review_exit(config, canonical_from, to_role, canonical_to),
+         :ok <- ensure_merging_exit(from_role, canonical_from, to_role, canonical_to) do
       if to_role in [:terminal, :merging] do
         {:error, :transition_not_allowed,
          "Transition #{inspect(from)} -> #{inspect(to)} into #{to_role} state #{inspect(canonical_to)} is human-only",
@@ -733,19 +867,42 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
-  defp ensure_initial_status_allowed(config, status) do
-    case Config.state_role(config, status) do
-      {:ok, {:merging, canonical}} ->
-        {:error, :transition_not_allowed, "Setting #{inspect(canonical)} is human-only on the Project board",
-         %{to: status, role: :merging}}
-
-      _ ->
-        ensure_test_entry(config, nil, status)
+  defp ensure_review_exit(config, from, to_role, to) do
+    if config.states.merging != [] and same_name?(from, "In Review") and
+         not same_name?(from, to) and to_role not in [:in_progress, :terminal, :merging] do
+      {:error, :transition_not_allowed,
+       "In Review can only resume In Progress through the CLI; other exits require the human Project board",
+       %{from: from, to: to, required_to_role: :in_progress}}
+    else
+      :ok
     end
   end
 
-  defp ensure_test_entry(config, from_role, target) do
-    if config.states.merging != [] and same_name?(target, "Test") and from_role != :merging do
+  defp ensure_merging_exit(from_role, from, to_role, to) do
+    if from_role == :merging and to_role not in [:merging, :terminal] and
+         not (to_role == :hold and (same_name?(to, "Test") or same_name?(to, "In Review"))) do
+      {:error, :transition_not_allowed,
+       "Merging can only advance to Test or return to In Review through the CLI; other exits require the human Project board",
+       %{from: from, to: to, required_to_role: :hold}}
+    else
+      :ok
+    end
+  end
+
+  defp ensure_initial_status_allowed(config, status) do
+    case Config.state_role(config, status) do
+      {:ok, {role, canonical}} when role in [:merging, :terminal] ->
+        {:error, :transition_not_allowed, "Setting #{inspect(canonical)} is human-only on the Project board",
+         %{to: status, role: role}}
+
+      _ ->
+        ensure_test_entry(config, nil, nil, status)
+    end
+  end
+
+  defp ensure_test_entry(config, from_role, from, target) do
+    if config.states.merging != [] and same_name?(target, "Test") and
+         not same_name?(from, target) and from_role != :merging do
       {:error, :transition_not_allowed, "Test requires a transition from the configured Merging role",
        %{to: target, required_from_role: :merging}}
     else
@@ -957,10 +1114,17 @@ defmodule SymphonyT3.GitHubProject do
       [%{"id" => item_id} = existing_item] when is_binary(item_id) ->
         {current_status, _} = extract_status(existing_item, field)
 
-        if same_name?(current_status, option["name"]) do
-          {:ok, build_enrollment_result(build_normalized_issue(config, issue_node, existing_item, field), false)}
-        else
-          mutate_and_verify_enrollment(config, token, parsed, field, option, item_id, false)
+        cond do
+          same_name?(current_status, option["name"]) ->
+            {:ok, build_enrollment_result(build_normalized_issue(config, issue_node, existing_item, field), false)}
+
+          config.states.merging != [] and is_binary(current_status) ->
+            {:error, :transition_not_allowed,
+             "Enroll cannot change status of an attached issue; use issue status with --from",
+             %{ref: parsed.ref, from: current_status, to: option["name"]}}
+
+          true ->
+            mutate_and_verify_enrollment(config, token, parsed, field, option, item_id, false)
         end
 
       many ->

@@ -41,7 +41,7 @@ cd symphony/t3
 
 - **只用 `$symphony-issue` 提单 / 补单**：完成第 2 步且 `doctor` 返回 `ok: true` 后，在任意 T3 会话里直接发送：
   - `$symphony-issue 提单`：新建待开发 Issue 并入板 `Todo` 或 `Backlog`。
-  - `$symphony-issue` 或 `$symphony-issue 补单`：做完活后轻量补建收口 Issue（`In Review` / `Test` / `Done`），不改线程标题、不进分组，并在当前会话输出简短完成汇报。
+  - `$symphony-issue` 或 `$symphony-issue 补单`：做完活后轻量补建收口 Issue（默认 `In Review`；未启用 Merging 时也可为 `Test`，`Done` 仅限人类在看板操作），不改线程标题、不进分组，并在当前会话输出简短完成汇报。
   - `$symphony-issue 托管`：在补单基础上改短标题并加入 `Symphony` 分组，交由 Symphony 跟进后续 `Rework` 唤醒与 `Done` 归档。
   不需要开启定时调度线程。
 - **各自运行 `Symphony` 定时调度器**：如果多名同事在同一块看板上各自运行 `Symphony`，每个人的 `WORKFLOW.md` **必须配置互斥的 `t3.assignees` 列表**（例如同事 A 写 `assignees: [alice]`，同事 B 写 `assignees: [bob]`），防止两台机器同时派发同一个 `Todo` Issue。
@@ -98,7 +98,7 @@ Prompt body for {{ issue.identifier }} ({{ issue.url }})
 - `t3_project_id`：非空字符串，指定目标代码仓在 T3 Code 中的 `projectId`。配置后，`plan` 会自动把 `"projectId"` 注入 `t3_thread_launch` 和 `link_issue` 的 `tool_calls` 参数（编排线程也会用它调用 `t3_thread_list`）。
 - `thread_title_prefix`：可选 `1..16` 位字符串，不能包含空白字符、`#`、`/`、`[` 或 `]`（如 `K`）。用于生成短标题 `<prefix>-<number> · <摘要>`（例如 `K-81 · 内网环境打开智能问答台账页面加载失败`）；省略时格式为 `#<number> · <摘要>`。格式化时会剥离前导 `[...]` / `【...】` 标签、折叠空白，并将超过 24 字形的摘要截断为 23 字形加 `…`（无有效摘要时回退为 `Issue N`）。
 - `assignees`：非空 GitHub 登录名列表，元素不能含空白（大小写不敏感去重）。配置后，`plan` 仅对命中该列表的 Issue 执行 `dispatch`、`resume` 与开放态角色报告（`missing_thread_for_resume`、`resume_unclaimed`、`dispatch_thread_idle`），同时仍为已关联的托管线程正常输出 `release`、`thread_error` 和 `orphan_thread_error`。
-- `exclude_labels`：可选非空标签字符串列表（大小写不敏感去重）。配置后，带有其中任意标签的 `Todo` Issue 不会被 `plan` 派发新 Lead（适合屏蔽 `triage:follow-up` 补单或待决策单）；已由托管线程接管的 `Rework` 唤醒和 `Done` 归档不受影响。同时，`plan` 会自动读取 GitHub 原生 `blockedBy` 依赖，只要 `Todo` 存在任意未关闭（`OPEN`）前置单就不会提前派发，待前置单关闭后自动放行；运行中遇到阻塞时建议把看板状态流转到 `states.hold` 中的 `Blocked` 以立即释放槽位，解除后拖入 `Rework` 即可唤醒原线程续跑。
+- `exclude_labels`：可选非空标签字符串列表（大小写不敏感去重）。配置后，带有其中任意标签的 `Todo` Issue 不会被 `plan` 派发新 Lead（适合屏蔽 `triage:follow-up` 补单或待决策单）；已由托管线程接管的 `Rework` 唤醒和 `Done` 归档不受影响。同时，`plan` 会自动读取 GitHub 原生 `blockedBy` 依赖，只要 `Todo` 存在任意未关闭（`OPEN`）前置单就不会提前派发，待前置单关闭后自动放行；PowerAgent 运行中遇到阻塞时进入 `In Review`，记录 `BLOCKED` 结论和具体原因；人类在原 T3 线程回复后由原 Lead 认领 `In Progress`，或在看板移入 `Rework` 唤醒原线程。通用自定义状态仍按各自配置执行。
 - `base_ref`：不含空白的 git ref（如 `origin/master`），会写入 `dispatch` 动作的 `workspaceStrategy.baseRef`。
 - `model_selection`：派发新 Lead 时使用的模型配置（`model` 必填；可选 `provider`、`instance_id` / `instanceId` 与 `options`），输出时统一规范化为驼峰 `modelSelection`。
 - `workers`：可选多节点执行池配置（由单台调度机统一编排本机 + 远端 T3 Linked Environment 机器），与责任人完全解耦（`t3.assignees` 仅作为扫描范围过滤策略，不绑定任何机器）。每个节点支持 `id`、`environment_id`（远端必填，本机省略）、`t3_project_id`（远端必填）、`max_concurrent_agents`、`model_selection`、`cli_path` 与 `workflow_path`。新 `Todo` 统一按 `used / max_concurrent_agents` 最小占用率在所有在线空闲节点间均衡分配；槽位按节点分别以「`In Progress` ∪ 运行中托管线程」去重计数（推到 `In Review` / `Test` / `Done` 且线程空闲时释放）。
@@ -130,20 +130,24 @@ symphony-t3 [--workflow PATH] issue status <owner/repo#number> --from <S> --to <
 
 ### 可选 Merging 流程
 
-默认不启用 Merging，现有 Rework 和 In Review 流程保持原行为。目标仓库先在 `WORKFLOW.md` 定义 Merging 合约、当前候选 helper 和合并前 guard，再在调度配置的 `t3.states` 添加 `merging: [Merging]`。Merging 与其他状态类别不能重叠。所有 `issue status`、`issue create` 和 `issue enroll` 命令都拒绝把状态写入已配置的 Merging 类别，返回 `transition_not_allowed`，退出码为 `5`。人类在看板把 `In Review` 移到 `Merging`。
+默认不启用 Merging，现有 Rework 和 In Review 流程保持原行为。目标仓库先在 `WORKFLOW.md` 定义 Merging 合约、当前候选 helper 和合并前 guard，再在调度配置的 `t3.states` 添加 `merging: [Merging]`。Merging 与其他状态类别不能重叠。所有 `issue status`、`issue create` 和 `issue enroll` 命令都拒绝把状态写入已配置的 Merging 或终态（如 `Done`）类别，返回 `transition_not_allowed`，退出码为 `5`。人类在看板把 `In Review` 移到 `Merging`。
 
-`plan` 按 `status_updated_at`、Issue 编号选择最早候选，仅唤醒其唯一、空闲且关联完整的原托管 Lead，沿用其 worker 和并发槽位。动作仍为 `resume`，附带 `phase: "merging"` 和 `status_updated_at`。`tool_calls` 仍为 `t3_thread_send` 的 `mode: "queue"`，`clientRequestId` 固定为 `merge:<issue_ref>:<status_updated_at>`。编排器必须原样执行这些参数，不重写消息、不启动新 Lead、不重新生成请求标识。单个项目配置的所有 worker 共用一个 Merging 名额。
+`plan` 仅扫描命中 `t3.assignees`（若已配置）的开放 Merging 候选，按 `status_updated_at`、Issue 编号选择最早候选，仅唤醒其唯一、空闲且关联完整的原托管 Lead，沿用其 worker 和并发槽位。动作仍为 `resume`，附带 `phase: "merging"` 和 `status_updated_at`。`tool_calls` 仍为 `t3_thread_send` 的 `mode: "queue"`，`clientRequestId` 固定为 `merge:<issue_ref>:<status_updated_at>`。编排器必须原样执行这些参数，不重写消息、不启动新 Lead、不重新生成请求标识。单个项目配置的所有 worker 共用一个 Merging 名额。
 
-任意 Merging 候选的线程正在运行、出错、缺少时间戳，或 `thread.updated_at >= issue.status_updated_at` 时，整个合并流程等待并报告实际阻塞的 Issue 和线程。即使较晚的候选已被唤醒，也不再唤醒最早候选。空闲或中断后仍停留在 Merging 的原 Lead 不会自动重发合并请求，须先核对远端 PR 和目标分支。缺少唯一原线程、关联冲突、缺少状态修订或 worker 容量不足时不派发。任意 worker 离线时保守等待，因为无法排除离线节点存在未收齐的重复或未结束合并。若人工撤回 Merging 到 `In Review` 或其他 hold 状态，但原托管线程仍在运行或出错，则报告 `merging_hold_activity_pending` 并继续占住全局合并通道，待线程停止或人工查清错误。其他 `In Progress` 开发工作不阻塞合并通道。Rework 与普通派单继续使用各自既有规则。
+任意 Merging 候选的线程正在运行、出错、缺少时间戳，或 `thread.updated_at >= issue.status_updated_at` 时，整个合并流程等待并报告实际阻塞的 Issue 和线程。即使较晚的候选已被唤醒，也不再唤醒最早候选。空闲或中断后仍停留在 Merging 的原 Lead 不会自动重发合并请求，须先核对远端 PR 和目标分支。缺少唯一原线程、关联冲突、缺少状态修订或 worker 容量不足时不派发。任意 worker 离线时保守等待，因为无法排除离线节点存在未收齐的重复或未结束合并。启用 Merging 后（约定待审与交测 hold 状态使用 `"In Review"` 与 `"Test"`），对开放的非 `Test`、非终态条目（含 `Backlog` 等未配置状态）按每批最多 25 条（规避 GitHub 100 条主扫描静默截断）读取最新 5 条真实 GitHub Project 状态变更事件，按当前 project 和最新事件识别撤回。事件必须匹配当前状态及字段更新时间，事件时间必须等于字段更新时间或最多晚 15 秒（兼容直接建入 `In Review` 的初始空 `previousStatus`）；缺失、过期、早于字段更新时间、同刻多条或隐藏 Project 等歧义不视为已确认。若最新事件表明从 Merging 直接撤回到 `In Review` / `Rework` / `In Progress` / `Todo` / `Backlog`（或清空状态、或活动线程尚未落库/缺少有效时间线事件），且原托管线程仍在运行或出错，则报告 `merging_hold_activity_pending` 并保留全局合并通道；已关联本实例托管线程的开放 Merging 条目即使中途改派 `assignees` 也继续纳入 `merging_outcome_pending` 对账保护。普通 `In Review` / `Rework` / `In Progress` / `Backlog` 的运行和错误线程在时间线确认非 Merging 来源后不阻塞其他合并。`Test` 释放合并通道。其他 `In Progress` 开发工作不阻塞合并通道。未启用 Merging 时不查询时间线。Rework 与普通派单继续使用各自既有规则。
 
-Merging 消息要求 Lead 保持 Merging，按目标仓库 `WORKFLOW.md` 验证明确的人类授权、精确当前候选和当前 `status_updated_at`，并执行 helper 与 guard。看板状态本身不授予合并权限。启用后，CLI 仅允许从 Merging 角色转入 `Test`，拒绝 `In Review -> Test` 及 create、enroll 直接写入 `Test`，状态名忽略大小写和首尾空白。CLI 不验证远端合并事实，Lead 仍须先完成合并核验。未启用时保留原流转行为。Merging 内禁止修改候选或自行批准。只有授权且符合门禁时使用 `power-land`，结果未知时只核对、不重试。确认合并后进入 `Test`，源码变化或人工反馈按合约退回 `In Review` 或 `Rework`，不会进入 `Done`。
+Merging 消息要求 Lead 保持 Merging，按目标仓库 `WORKFLOW.md` 验证明确的人类授权、精确当前候选和当前 `status_updated_at`，并执行 helper 与 guard。看板状态本身不授予合并权限。启用后，CLI 仅允许从 Merging 角色转入 `Test`（或幂等保持 `Test -> Test`），拒绝 `In Review -> Test` 及 create、enroll 直接写入 `Test`，状态名忽略大小写和首尾空白；从 Merging 迁出通过 CLI 仅允许进入 `Test` 或退回 `In Review`（拒绝 `Merging -> Rework / Todo / In Progress`，避免自写 `Rework` 触发 `resume_unclaimed` 死锁）。CLI 不验证远端合并事实，Lead 仍须先完成合并核验。未启用时保留原流转行为。启用后，CLI 从 `In Review` 仅允许回到 in_progress 角色或保持原状态；`Todo`、`Rework` 等其他出口留给人类看板，既有 `Merging`、`Test`、`Done` 门禁继续适用。Merging 内禁止新增未经批准的功能改动或自行批准；仅允许按目标仓库合约在无冲突且门禁复验通过时同步目标基线，冲突或门禁失败时退回 `In Review`。只有授权且符合门禁时使用 `power-land`，结果未知时只核对、不重试。确认合并后进入 `Test`，人工反馈按合约走看板 `Rework`，不会进入 `Done`。
+
+PowerAgent 模板统一使用 `Backlog / Todo / In Progress / In Review / Merging / Test / Rework / Done`。`In Review` 是统一人工决策暂停态，覆盖 PR 就绪、设计、权限、依赖阻塞及阶段或整单轮次上限；`BLOCKED` 仍是结论及原因，不再是看板状态。人类在原 T3 线程回复时，由原 Lead 使用带 `--from "In Review"` 的命令认领 `In Progress`，调度器不重复唤醒。人类看板 `Rework` 继续唤醒原 Lead。只有明确批准精确当前 PR 的 Project `In Review -> Merging` 才能进入合并门禁，KOMP 无候选时拒绝合并。未知已发送合并结果继续留在 `Merging` 核对，不重试。
+
+模板轮次与 KOMP `TEAM.md`、Lead skill 对齐。首次交付（`Todo -> In Review`）最多 4 轮，`origin/master` 合并冲突同步独立 2 轮，合入后每次回归退回（`Test -> Rework`）独立 3 轮，整单累计硬上限 10 轮，拆子单元不重置。提供方容量不足、额度耗尽或冷工作树缺前置依赖，且未留下业务代码改动时不扣业务轮；连续 2 次基建中断无业务进展即暂停。具体计轮、自主推进与人工拍板边界以目标仓库当前规则为准。验证通过且审查返回 `0 P1` 时立即在已验 SHA 用 `power-deliver` 交待审 PR，不为 `P2/P3` 追加轮次。因审查返修 2 次后验证已绿但仍有争议性 `P1`，先推送标题、正文和 Workpad 标注 `[REVIEW-DISPUTE]` 及双方证据的待审 PR，再在 `In Review` 等人类裁决；争议解决前不准备合并候选、不写 `t3-merging:v1` marker。
 
 本工具仍为纯计划器，没有额外队列、服务或数据库。每次计划需要完整、当前的全部线程及看板快照，并由单一编排器执行。同一旧快照会产生同一请求标识，执行层必须保留 T3 的请求幂等语义。快照检查不能代替跨机事务锁，不能阻止绕过编排器的手工合并，也不能独立证明人类授权或远端合并结果。模板中的 Merging 配置默认注释，启用时必须同步目标仓库合约。
 
 ### `issue create` 与 `issue enroll`
 
-- **`issue create`**：建单前先校验 `--status` 是否存在于看板 `Status` 选项、仓库标签与指派人是否全部有效，校验失败直接中止，不留下孤儿 Issue。校验通过后依次完成创建 Issue、加入 Project V2、设置 `Status` 与读回核验，并在返回 JSON 中附带 `short_title`（如 `K-226 · ...`）。如果建单成功但入板或写状态失败，错误 `details.created_issue` 会带出已建 Issue 的 `ref`、`number` 与 `url`，便于用 `issue enroll` 幂等恢复而不重复建单。
-- **`issue enroll`**：将已有的 `OPEN` 状态 Issue 加入 Project V2 并设置指定 `Status`（已关单返回 `issue_closed` 退出码 `5`）。如果该 Issue 已在看板且处于目标状态，跳过写操作，避免无谓刷新 `status_updated_at`。
+- **`issue create`**：建单前先校验 `--status` 是否允许通过 CLI 写入（拒绝 `Merging`、终态 `Done` 及启用 Merging 时的 `Test`）、是否存在于看板 `Status` 选项、仓库标签与指派人是否全部有效，校验失败直接中止，不留下孤儿 Issue。校验通过后依次完成创建 Issue、加入 Project V2、设置 `Status` 与读回核验，并在返回 JSON 中附带 `short_title`（如 `K-226 · ...`）。如果建单成功但入板或写状态失败，错误 `details.created_issue` 会带出已建 Issue 的 `ref`、`number` 与 `url`，便于用 `issue enroll` 幂等恢复而不重复建单。
+- **`issue enroll`**：将已有的 `OPEN` 状态 Issue 加入 Project V2 并设置指定 `Status`（已关单返回 `issue_closed` 退出码 `5`；禁止写入 `Merging`、终态 `Done` 及启用 Merging 时的 `Test`）。如果该 Issue 已在看板且处于目标状态，跳过写操作，避免无谓刷新 `status_updated_at`。启用 Merging 后，任何已入板且已有非空状态的 Issue 均不允许通过 enroll 跨状态改写（仅允许为空状态的半入板条目补写初始状态）；状态流转须使用带 `--from` 的 `issue status`。
 
 ### `plan --threads <path|->`
 
@@ -159,10 +163,10 @@ Merging 消息要求 Lead 保持 Merging，按目标仓库 `WORKFLOW.md` 验证�
 - **无状态 `resume_unclaimed` 保护**：当处于 `Rework` 的开放 Issue 没有 `running` / `error` / 冲突阻塞，且其空闲托管线程的 `updated_at > issue.status_updated_at` 时，`plan` 输出 `report(reason: "resume_unclaimed")` 而不再重复发 `resume`，且不占用并发槽位。
 - **可执行 `tool_calls`**：每个输出动作均附带可直接按序执行的 `tool_calls`：
   - `dispatch`：内联渲染 `WORKFLOW.md` Prompt，按序返回调用：`t3_thread_launch`（使用临时标题 `"[owner/repo#N]"`）、`link_issue`（本地 worker 专有，将 `"$launched.threadId"` 替换为真实线程 ID）、`t3_thread_update`（仅在 `link_issue` 成功后改名为 `K-N · ...` / `#N · ...`）、`t3_thread_group`（`action: "ungroup"`，移出继承的 `Schedules` 等分组）和 `t3_thread_organize`（`action: "unpin"`，保证不置顶）。
-  - `repair`：针对仍停留在精确临时标题的托管 Run 补链和/或改短标题；处于 `Rework` 或终态的未关联 Run 上报 `repair_deferred`；多个候选上报 `ambiguous_repair`。
+  - `repair`：针对仍停留在精确临时标题的托管 Run 补链和/或改短标题；处于 `Rework`、`Merging` 或终态的未关联 Run 上报 `repair_deferred`；多个候选上报 `ambiguous_repair`。
   - `resume`：返回 `t3_thread_send`（`mode: "queue"`），Rework 提示原线程先认领 `In Progress` 再修改代码。Merging 提示原 Lead 执行上述合约。
   - `release`：返回 `t3_thread_organize`（`action: "archive"`）。
-  - `report`：`tool_calls` 为 `[]`，供编排线程上报 Inbox（原因包括 `binding_conflict`、`thread_error`、`missing_thread_for_resume`、`orphan_thread_error`、`dispatch_thread_idle`、`resume_unclaimed`、`repair_deferred`、`ambiguous_repair`）。
+  - `report`：`tool_calls` 为 `[]`，供编排线程上报 Inbox（原因包括 `binding_conflict`、`thread_error`、`missing_thread_for_resume`、`orphan_thread_error`、`dispatch_thread_idle`、`resume_unclaimed`、`repair_deferred`、`ambiguous_repair`、`merging_worker_unavailable`、`merging_hold_activity_pending`、`merging_outcome_pending`、`merging_owner_missing_or_ambiguous`、`merging_owner_conflict`）。
 
 `prompt <owner/repo#number> [--attempt N]` 保留用于手工检查和重试 Prompt 渲染。
 

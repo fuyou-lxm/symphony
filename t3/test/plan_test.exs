@@ -33,6 +33,7 @@ defmodule SymphonyT3.PlanTest do
       url: "https://github.com/Acme/PowerAgent/issues/#{number}",
       state: state,
       status_updated_at: Keyword.get(opts, :status_updated_at),
+      status_transition: Keyword.get(opts, :status_transition),
       issue_state: Keyword.get(opts, :issue_state, "OPEN"),
       state_reason: nil,
       assignees: Keyword.get(opts, :assignees, []),
@@ -1968,7 +1969,7 @@ defmodule SymphonyT3.PlanTest do
     assert args["message"] =~ "exact current candidate"
     assert args["message"] =~ "2026-12-09T10:00:00Z"
     assert args["message"] =~ "Never grant or fabricate approval"
-    assert args["message"] =~ "Do not modify source"
+    assert args["message"] =~ "Do not introduce unapproved feature edits in Merging"
     assert args["message"] =~ "power-land only"
     assert args["message"] =~ "outcome is unknown, reconcile only"
     assert args["message"] =~ "Never advance to Done"
@@ -2081,8 +2082,9 @@ defmodule SymphonyT3.PlanTest do
     candidate = issue(2, "Merging", status_updated_at: "2026-12-09T10:00:00Z")
     config = merging_config()
 
-    for hold <- ["In Review", "Test"], status <- ["running", "error"] do
-      result = Plan.compute([issue(1, hold), candidate], [merge_owner(1, %{status: status}), merge_owner(2)], config)
+    for state <- ["In Review", "Rework", "In Progress", "Todo", "Backlog"], status <- ["running", "error"] do
+      withdrawn = issue(1, state, status_transition: %{previous_status: "Merging"})
+      result = Plan.compute([withdrawn, candidate], [merge_owner(1, %{status: status}), merge_owner(2)], config)
 
       assert Enum.any?(
                result.actions,
@@ -2093,9 +2095,63 @@ defmodule SymphonyT3.PlanTest do
       refute Enum.any?(result.actions, &(&1.action == "resume"))
     end
 
-    for {state, status} <- [{"In Progress", "running"}, {"In Review", "idle"}] do
-      result = Plan.compute([issue(1, state), candidate], [merge_owner(1, %{status: status}), merge_owner(2)], config)
+    for state <- ["In Review", "Rework", "In Progress", "Todo", "Backlog", "Test"], status <- ["running", "error"] do
+      ordinary = issue(1, state, status_transition: %{previous_status: "In Progress"})
+      result = Plan.compute([ordinary, candidate], [merge_owner(1, %{status: status}), merge_owner(2)], config)
       assert Enum.any?(result.actions, &(&1.action == "resume" and &1.issue_ref == "Acme/PowerAgent#2"))
     end
+
+    for state <- ["In Review", "Rework", "In Progress", "Todo", "Backlog", nil], status <- ["running", "error"] do
+      result =
+        Plan.compute([issue(1, state), candidate], [merge_owner(1, %{status: status}), merge_owner(2)], config)
+
+      assert Enum.any?(result.actions, &(Map.get(&1, :reason) == "merging_hold_activity_pending"))
+    end
+
+    for status <- ["running", "error"] do
+      test_stage =
+        Plan.compute([issue(1, "Test"), candidate], [merge_owner(1, %{status: status}), merge_owner(2)], config)
+
+      assert Enum.any?(test_stage.actions, &(&1.action == "resume" and &1.issue_ref == "Acme/PowerAgent#2"))
+    end
+
+    for state <- ["In Review", "In Progress"] do
+      result = Plan.compute([issue(1, state), candidate], [merge_owner(1, %{status: "idle"}), merge_owner(2)], config)
+      assert Enum.any?(result.actions, &(&1.action == "resume" and &1.issue_ref == "Acme/PowerAgent#2"))
+    end
+
+    filtered_cfg = merging_config(%{"assignees" => ["fuyou-lxm"]})
+
+    foreign_first =
+      issue(1, "Merging",
+        status_updated_at: "2026-12-09T08:00:00Z",
+        assignees: ["MenglingWang"]
+      )
+
+    owned_second =
+      issue(2, "Merging",
+        status_updated_at: "2026-12-09T10:00:00Z",
+        assignees: ["fuyou-lxm"]
+      )
+
+    filtered_plan = Plan.compute([foreign_first, owned_second], [merge_owner(2)], filtered_cfg)
+
+    assert [%{action: "resume", phase: "merging", issue_ref: "Acme/PowerAgent#2"}] = filtered_plan.actions
+
+    reassigned_running_plan =
+      Plan.compute(
+        [foreign_first, owned_second],
+        [merge_owner(1, %{status: "running"}), merge_owner(2)],
+        filtered_cfg
+      )
+
+    assert [%{action: "report", reason: "merging_outcome_pending", issue_ref: "Acme/PowerAgent#1", thread_id: "lead-1"}] =
+             reassigned_running_plan.actions
+
+    reassigned_solo_plan =
+      Plan.compute([foreign_first], [merge_owner(1, %{status: "running"})], filtered_cfg)
+
+    assert [%{action: "report", reason: "merging_outcome_pending", issue_ref: "Acme/PowerAgent#1", thread_id: "lead-1"}] =
+             reassigned_solo_plan.actions
   end
 end

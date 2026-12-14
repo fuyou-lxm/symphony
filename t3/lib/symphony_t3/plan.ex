@@ -896,52 +896,94 @@ defmodule SymphonyT3.Plan do
   defp build_merging_actions(issues, threads_by_ref, config, slots, unavailable_set) do
     candidates =
       issues
-      |> Enum.filter(&(&1.issue_state == "OPEN" and role_for(&1, config) == :merging))
+      |> Enum.filter(&open_matching_role?(&1, config, :merging))
       |> Enum.sort_by(&{merging_revision(&1), &1.number})
 
     unresolved =
-      Enum.find(candidates, fn issue ->
-        threads = Map.get(threads_by_ref, issue.ref, [])
-        Enum.any?(threads, &(not merging_thread_predates_entry?(issue, &1)))
-      end)
+      issues
+      |> Enum.filter(&tracked_open_merging?(&1, threads_by_ref, config))
+      |> Enum.sort_by(&{merging_revision(&1), &1.number})
+      |> Enum.find(&unresolved_merging_issue?(&1, threads_by_ref))
 
     unsettled_hold = Enum.find_value(issues, &unsettled_hold_owner(&1, threads_by_ref, config))
 
-    case candidates do
-      [] ->
+    case {candidates, unresolved} do
+      {[], nil} ->
         {[], slots, 0}
 
-      [first | _] ->
-        cond do
-          MapSet.size(unavailable_set) > 0 ->
-            {[merging_report(first, "merging_worker_unavailable")], slots, 0}
+      {[], blocking} ->
+        {[merging_pending_report(blocking, threads_by_ref)], slots, 0}
 
-          unsettled_hold ->
-            {issue, thread} = unsettled_hold
-            report = merging_report(issue, "merging_hold_activity_pending") |> Map.put(:thread_id, thread.thread_id)
-            {[report], slots, 0}
-
-          unresolved ->
-            attached = Map.get(threads_by_ref, unresolved.ref, [])
-            report = merging_report(unresolved, "merging_outcome_pending")
-            blocking_thread = Enum.find(attached, &(not merging_thread_predates_entry?(unresolved, &1)))
-            report = Map.put(report, :thread_id, blocking_thread.thread_id)
-            {[report], slots, 0}
-
-          true ->
-            schedule_merging(first, Map.get(threads_by_ref, first.ref, []), config, slots)
-        end
+      {[first | _], blocking} ->
+        decide_merging_candidate(first, blocking, unsettled_hold, threads_by_ref, config, slots, unavailable_set)
     end
   end
 
+  defp decide_merging_candidate(first, unresolved, unsettled_hold, threads_by_ref, config, slots, unavailable_set) do
+    cond do
+      MapSet.size(unavailable_set) > 0 ->
+        {[merging_report(first, "merging_worker_unavailable")], slots, 0}
+
+      unsettled_hold ->
+        {issue, thread} = unsettled_hold
+        report = merging_report(issue, "merging_hold_activity_pending") |> Map.put(:thread_id, thread.thread_id)
+        {[report], slots, 0}
+
+      unresolved ->
+        {[merging_pending_report(unresolved, threads_by_ref)], slots, 0}
+
+      true ->
+        schedule_merging(first, Map.get(threads_by_ref, first.ref, []), config, slots)
+    end
+  end
+
+  defp tracked_open_merging?(issue, threads_by_ref, config) do
+    issue.issue_state == "OPEN" and role_for(issue, config) == :merging and
+      (issue_matches_assignees?(issue, config) or Map.get(threads_by_ref, issue.ref, []) != [])
+  end
+
+  defp unresolved_merging_issue?(issue, threads_by_ref) do
+    threads_by_ref
+    |> Map.get(issue.ref, [])
+    |> Enum.any?(&(not merging_thread_predates_entry?(issue, &1)))
+  end
+
+  defp merging_pending_report(unresolved, threads_by_ref) do
+    blocking_thread =
+      threads_by_ref
+      |> Map.get(unresolved.ref, [])
+      |> Enum.find(&(not merging_thread_predates_entry?(unresolved, &1)))
+
+    merging_report(unresolved, "merging_outcome_pending")
+    |> Map.put(:thread_id, blocking_thread.thread_id)
+  end
+
   defp unsettled_hold_owner(issue, threads_by_ref, config) do
-    if issue.issue_state == "OPEN" and role_for(issue, config) == :hold do
+    if issue.issue_state == "OPEN" and
+         role_for(issue, config) not in [:merging, :terminal] and
+         not post_merge_test_state?(issue.state) and
+         withdrawn_or_unknown?(issue, config) do
       threads = Map.get(threads_by_ref, issue.ref, [])
 
       case Enum.find(threads, &(&1.status in ["running", "error"])) do
         nil -> nil
         thread -> {issue, thread}
       end
+    end
+  end
+
+  defp post_merge_test_state?(state) when is_binary(state),
+    do: String.downcase(String.trim(state)) == "test"
+
+  defp post_merge_test_state?(_), do: false
+
+  defp withdrawn_or_unknown?(issue, config) do
+    case Map.get(issue, :status_transition) do
+      %{previous_status: previous} when is_binary(previous) ->
+        match?({:ok, {:merging, _}}, Config.state_role(config, previous))
+
+      _ ->
+        true
     end
   end
 
@@ -962,15 +1004,11 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp schedule_merging(issue, attached, config, slots) do
-    case {issue_matches_assignees?(issue, config), attached} do
-      {true, [thread]} ->
-        schedule_merging_owner(issue, thread, config, slots)
+  defp schedule_merging(issue, [thread], config, slots),
+    do: schedule_merging_owner(issue, thread, config, slots)
 
-      _ ->
-        {[merging_report(issue, "merging_owner_missing_or_ambiguous")], slots, 0}
-    end
-  end
+  defp schedule_merging(issue, _attached, _config, slots),
+    do: {[merging_report(issue, "merging_owner_missing_or_ambiguous")], slots, 0}
 
   defp schedule_merging_owner(issue, thread, config, slots) do
     worker_id = thread_worker_id(thread, config)
@@ -1450,10 +1488,10 @@ defmodule SymphonyT3.Plan do
     Continue only in this original managed Lead thread #{action.thread_id} and its bound worktree. Keep the issue in #{action.status} during this merge attempt.
     Follow the repository WORKFLOW.md Merging contract, including the current candidate helper and guard bound to this exact status_updated_at and the exact current candidate.
     Read back the current board state and approval cycle. Validate explicit human authorization for the repository, PR, base and head SHA before any merge. This wake-up and the board state alone do not grant authorization. Never grant or fabricate approval.
-    Do not modify source, configuration or the candidate in Merging. Use power-land only when the contract authorizes it and all eligibility checks pass.
+    Do not introduce unapproved feature edits in Merging; sync the target base branch only as authorized by the repository WORKFLOW.md Merging contract when clean and re-verified, returning to In Review on conflicts or failed checks. Use power-land only when the contract authorizes it and all eligibility checks pass.
     Before any merge, reconcile prior attempts against the current remote PR and target branch. If an attempt's outcome is unknown, reconcile only. Do not retry or issue a duplicate merge after interruption.
     Use this worker's Symphony CLI for status updates: #{cli_prefix}
-    Only a verified merge advances Merging to Test through the Symphony CLI. Changed source or manual feedback returns to In Review or Rework as the contract requires. Never advance to Done or close the issue.
+    Only a verified merge advances Merging to Test through the Symphony CLI. Changed source, conflicts or failed checks return to In Review as the contract requires; human-requested rework uses the Project board. Never advance to Done or close the issue.
     If authorization, candidate binding, guard evidence or outcome cannot be verified, keep Merging and report the blocker for reconciliation.
     """
     |> String.trim()
