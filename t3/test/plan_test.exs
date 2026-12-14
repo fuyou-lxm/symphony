@@ -1382,6 +1382,20 @@ defmodule SymphonyT3.PlanTest do
                  "title" => "K-4 · Add V3+",
                  "clientRequestId" => "rename:Acme/PowerAgent#4:2026-12-09T10:00:00Z"
                }
+             },
+             %{
+               tool: "t3_thread_group",
+               arguments: %{
+                 "threadId" => "$launched.threadId",
+                 "action" => "ungroup"
+               }
+             },
+             %{
+               tool: "t3_thread_organize",
+               arguments: %{
+                 "threadId" => "$launched.threadId",
+                 "action" => "unpin"
+               }
              }
            ]
 
@@ -1427,7 +1441,9 @@ defmodule SymphonyT3.PlanTest do
     [
       %{tool: "t3_thread_launch", arguments: full_launch_args},
       %{tool: "link_issue", arguments: full_link_args},
-      %{tool: "t3_thread_update", arguments: full_rename_args}
+      %{tool: "t3_thread_update", arguments: full_rename_args},
+      %{tool: "t3_thread_group", arguments: %{"threadId" => "$launched.threadId", "action" => "ungroup"}},
+      %{tool: "t3_thread_organize", arguments: %{"threadId" => "$launched.threadId", "action" => "unpin"}}
     ] = disp_full.tool_calls
 
     assert full_launch_args["title"] == "[Acme/PowerAgent#4]"
@@ -1671,20 +1687,29 @@ defmodule SymphonyT3.PlanTest do
              ~s(/Users/kang/.local/bin/symphony-t3 --workflow "/Users/kang/.config/symphony-t3/poweragent/WORKFLOW.md")
            )
 
-    # Local dispatch (#5 on ming) keeps all 3 tool calls without environmentId
+    # Local dispatch (#5 on ming) keeps all 5 tool calls without environmentId
     assert [
              %{tool: "t3_thread_launch", arguments: ming_launch},
              %{tool: "link_issue"},
-             %{tool: "t3_thread_update", arguments: ming_rename}
+             %{tool: "t3_thread_update", arguments: ming_rename},
+             %{tool: "t3_thread_group", arguments: ming_ungroup},
+             %{tool: "t3_thread_organize", arguments: ming_unpin}
            ] =
              dispatch_5.tool_calls
 
     refute Map.has_key?(ming_launch, "environmentId")
     assert ming_launch["projectId"] == "proj-ming"
     refute Map.has_key?(ming_rename, "environmentId")
+    assert ming_ungroup == %{"threadId" => "$launched.threadId", "action" => "ungroup"}
+    assert ming_unpin == %{"threadId" => "$launched.threadId", "action" => "unpin"}
 
-    # Remote dispatch (#6 on kang) omits cross-machine link_issue and instructs remote Run to call local link_issue
-    assert [%{tool: "t3_thread_launch", arguments: kang_launch}, %{tool: "t3_thread_update", arguments: kang_rename}] =
+    # Remote dispatch (#6 on kang) omits cross-machine link_issue and propagates environmentId to ungroup/unpin
+    assert [
+             %{tool: "t3_thread_launch", arguments: kang_launch},
+             %{tool: "t3_thread_update", arguments: kang_rename},
+             %{tool: "t3_thread_group", arguments: kang_ungroup},
+             %{tool: "t3_thread_organize", arguments: kang_unpin}
+           ] =
              dispatch_6.tool_calls
 
     assert kang_launch["environmentId"] == "env-kang"
@@ -1698,6 +1723,8 @@ defmodule SymphonyT3.PlanTest do
 
     assert String.contains?(kang_launch["message"], "/Users/kang/.local/bin/symphony-t3")
     assert kang_rename["environmentId"] == "env-kang"
+    assert kang_ungroup == %{"threadId" => "$launched.threadId", "action" => "ungroup", "environmentId" => "env-kang"}
+    assert kang_unpin == %{"threadId" => "$launched.threadId", "action" => "unpin", "environmentId" => "env-kang"}
 
     # Offline kang: no repair/release/resume/dispatch on kang; ming still handles its own capacity
     offline_result = Plan.compute(issues, threads, multi_config, unavailable_workers: ["kang"])
@@ -1891,5 +1918,184 @@ defmodule SymphonyT3.PlanTest do
     assert result.summary.available_slots_before == 2
     assert result.summary.available_slots_after == 0
     assert result.summary.skipped_capacity == 0
+  end
+
+  defp merging_config(overrides \\ %{}) do
+    config = build_config(4, overrides)
+    states = Map.put(config.states, :merging, ["Merging"])
+    %{config | states: states, state_roles: Map.put(config.state_roles, "merging", {:merging, "Merging"})}
+  end
+
+  defp merge_owner(number, overrides \\ %{}) do
+    Map.merge(
+      %{
+        managed: true,
+        thread_id: "lead-#{number}",
+        status: "idle",
+        issue_ref: "Acme/PowerAgent##{number}",
+        updated_at: ~U[2026-12-09 09:00:00Z]
+      },
+      overrides
+    )
+  end
+
+  test "Merging requires opt-in and resumes only the oldest approval cycle on its original worker" do
+    issues = [
+      issue(1, "Merging", status_updated_at: "2026-12-09T12:00:00Z"),
+      issue(3, "Merging", status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(2, "Merging", status_updated_at: "2026-12-09T10:00:00Z")
+    ]
+
+    threads = Enum.map([1, 2, 3], &merge_owner/1)
+    assert Plan.compute(issues, threads, build_config()).actions == []
+
+    config = merging_config()
+    plan = Plan.compute(issues, threads, config)
+    assert [%{action: "resume", phase: "merging", thread_id: "lead-2"} = action] = plan.actions
+    assert action.client_request_id == "merge:Acme/PowerAgent#2:2026-12-09T10:00:00Z"
+    assert action.status_updated_at == "2026-12-09T10:00:00Z"
+    assert plan.summary.resumed == 1
+    assert Plan.compute(Enum.reverse(issues), threads, config) == plan
+    assert Plan.compute(issues, threads, config) == plan
+
+    hydrated = Plan.attach_tool_calls(plan, %{}, config, workflow_path: "/local/WORKFLOW.md")
+    assert [%{tool_calls: [%{tool: "t3_thread_send", arguments: args}]}] = hydrated.actions
+    assert args["threadId"] == "lead-2"
+    assert args["mode"] == "queue"
+    assert args["clientRequestId"] == action.client_request_id
+    assert args["message"] =~ "original managed Lead thread lead-2"
+    assert args["message"] =~ "WORKFLOW.md Merging contract"
+    assert args["message"] =~ "exact current candidate"
+    assert args["message"] =~ "2026-12-09T10:00:00Z"
+    assert args["message"] =~ "Never grant or fabricate approval"
+    assert args["message"] =~ "Do not modify source"
+    assert args["message"] =~ "power-land only"
+    assert args["message"] =~ "outcome is unknown, reconcile only"
+    assert args["message"] =~ "Never advance to Done"
+    assert args["message"] =~ ~s(symphony-t3 --workflow "/local/WORKFLOW.md")
+    refute args["message"] =~ "claim In Progress"
+  end
+
+  test "Merging globally blocks on a later awakened, uncertain or interrupted owner" do
+    issues = [
+      issue(1, "Merging", status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(2, "Merging", status_updated_at: "2026-12-09T11:00:00Z")
+    ]
+
+    for overrides <- [
+          %{status: "running"},
+          %{status: "error"},
+          %{status: "idle", updated_at: ~U[2026-12-09 11:00:01Z]},
+          %{status: "idle", updated_at: ~U[2026-12-09 11:00:00Z]},
+          %{updated_at: nil}
+        ] do
+      threads = [merge_owner(1), merge_owner(2, overrides)]
+      result = Plan.compute(issues, threads, merging_config())
+
+      assert Enum.any?(
+               result.actions,
+               &(&1.reason == "merging_outcome_pending" and &1.issue_ref == "Acme/PowerAgent#2" and
+                   &1.thread_id == "lead-2")
+             )
+
+      refute Enum.any?(result.actions, &(&1.action == "resume"))
+    end
+
+    interrupted = merge_owner(2, %{updated_at: ~U[2026-12-09 11:30:00Z]})
+    result = Plan.compute([hd(issues), issue(2, "Test")], [merge_owner(1), interrupted], merging_config())
+    assert [%{action: "resume", issue_ref: "Acme/PowerAgent#1"}] = result.actions
+  end
+
+  test "Merging fails closed on missing revision, missing or duplicate owners, conflicts and capacity" do
+    config = merging_config()
+    candidate = issue(1, "Merging", status_updated_at: "2026-12-09T10:00:00Z")
+
+    for revision <- [nil, "bad"] do
+      result = Plan.compute([%{candidate | status_updated_at: revision}], [merge_owner(1)], config)
+      assert [%{action: "report", reason: "merging_outcome_pending"}] = result.actions
+    end
+
+    for threads <- [
+          [],
+          [merge_owner(1), merge_owner(1, %{thread_id: "duplicate"})],
+          [merge_owner(1, %{repair: :link})],
+          [merge_owner(1, %{conflict: :missing_primary_link})]
+        ] do
+      result = Plan.compute([candidate], threads, config)
+      refute Enum.any?(result.actions, &(&1.action in ["resume", "dispatch", "repair"]))
+      assert Enum.any?(result.actions, &(&1.action == "report"))
+    end
+
+    full = merging_config(%{"max_concurrent_agents" => 1})
+    result = Plan.compute([candidate, issue(2, "In Progress")], [merge_owner(1), merge_owner(2)], full)
+    assert result.actions == []
+    assert result.summary.skipped_capacity == 1
+  end
+
+  test "Merging across workers keeps one global lane and sends the original remote CLI contract" do
+    config =
+      merging_config(%{
+        "workers" => [
+          %{"id" => "local", "max_concurrent_agents" => 2},
+          %{
+            "id" => "remote",
+            "environment_id" => "env-r",
+            "t3_project_id" => "proj-r",
+            "max_concurrent_agents" => 2,
+            "cli_path" => "/remote/symphony-t3",
+            "workflow_path" => "/remote/WORKFLOW.md"
+          }
+        ]
+      })
+
+    issues = [
+      issue(1, "Merging", status_updated_at: "2026-12-09T10:00:00Z"),
+      issue(2, "Merging", status_updated_at: "2026-12-09T11:00:00Z")
+    ]
+
+    threads = [merge_owner(1, %{worker: "remote"}), merge_owner(2, %{worker: "local"})]
+    plan = Plan.compute(issues, threads, config)
+    assert [%{action: "resume", worker: "remote"}] = plan.actions
+    hydrated = Plan.attach_tool_calls(plan, %{}, config)
+    assert [%{tool_calls: [%{arguments: args}]}] = hydrated.actions
+    assert args["environmentId"] == "env-r"
+    assert args["message"] =~ ~s(/remote/symphony-t3 --workflow "/remote/WORKFLOW.md")
+
+    offline = Plan.compute(issues, threads, config, unavailable_workers: ["local"])
+    assert [%{action: "report", reason: "merging_worker_unavailable"}] = offline.actions
+    running = Plan.compute(issues, [hd(threads), merge_owner(2, %{worker: "local", status: "running"})], config)
+    refute Enum.any?(running.actions, &(&1.action == "resume"))
+  end
+
+  test "Merging does not claim Rework and Rework still follows its existing resume protocol" do
+    issues = [issue(1, "Merging", status_updated_at: "2026-12-09T10:00:00Z"), issue(2, "Rework")]
+    threads = [merge_owner(1, %{updated_at: ~U[2026-12-09 10:00:01Z]}), merge_owner(2)]
+    config = merging_config()
+    plan = Plan.compute(issues, threads, config) |> Plan.attach_tool_calls(%{}, config)
+    assert [%{action: "report"}, %{action: "resume", issue_ref: "Acme/PowerAgent#2", tool_calls: [call]}] = plan.actions
+    assert call.arguments["message"] =~ "claim In Progress"
+    refute call.arguments["message"] =~ "Merging contract"
+  end
+
+  test "Merging waits for a revoked merge owner in hold while allowing parallel development" do
+    candidate = issue(2, "Merging", status_updated_at: "2026-12-09T10:00:00Z")
+    config = merging_config()
+
+    for hold <- ["In Review", "Test"], status <- ["running", "error"] do
+      result = Plan.compute([issue(1, hold), candidate], [merge_owner(1, %{status: status}), merge_owner(2)], config)
+
+      assert Enum.any?(
+               result.actions,
+               &(&1.action == "report" and &1.reason == "merging_hold_activity_pending" and
+                   &1.issue_ref == "Acme/PowerAgent#1" and &1.thread_id == "lead-1")
+             )
+
+      refute Enum.any?(result.actions, &(&1.action == "resume"))
+    end
+
+    for {state, status} <- [{"In Progress", "running"}, {"In Review", "idle"}] do
+      result = Plan.compute([issue(1, state), candidate], [merge_owner(1, %{status: status}), merge_owner(2)], config)
+      assert Enum.any?(result.actions, &(&1.action == "resume" and &1.issue_ref == "Acme/PowerAgent#2"))
+    end
   end
 end

@@ -138,7 +138,9 @@ defmodule SymphonyT3.MainTest do
                    "tool_calls" => [
                      %{"tool" => "t3_thread_launch"},
                      %{"tool" => "link_issue"},
-                     %{"tool" => "t3_thread_update"}
+                     %{"tool" => "t3_thread_update"},
+                     %{"tool" => "t3_thread_group", "arguments" => %{"action" => "ungroup"}},
+                     %{"tool" => "t3_thread_organize", "arguments" => %{"action" => "unpin"}}
                    ]
                  }
                ] =

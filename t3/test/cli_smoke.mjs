@@ -15,6 +15,7 @@ const OPTIONS = [
   { id: 'opt-progress', name: 'In Progress' },
   { id: 'opt-rework', name: 'Rework' },
   { id: 'opt-review', name: 'In Review' },
+  { id: 'opt-merging', name: 'Merging' },
   { id: 'opt-test', name: 'Test' },
   { id: 'opt-done', name: 'Done' },
 ];
@@ -449,7 +450,7 @@ Broken {{ missing_var }}
   assert.equal(plan1.body.data.actions[2].launch_title, '[Acme/PowerAgent#1]');
   assert.equal(plan1.body.data.actions[2].title, '#1 · Ship planner');
   assert.equal(plan1.body.data.actions[2].client_request_id, 'Acme/PowerAgent#1:2026-12-09T04:00:00Z');
-  assert.equal(plan1.body.data.actions[2].tool_calls.length, 3);
+  assert.equal(plan1.body.data.actions[2].tool_calls.length, 5);
   assert.equal(plan1.body.data.actions[2].tool_calls[0].tool, 't3_thread_launch');
   assert.equal(plan1.body.data.actions[2].tool_calls[0].arguments.title, '[Acme/PowerAgent#1]');
   assert.match(plan1.body.data.actions[2].tool_calls[0].arguments.message, /Acme\/PowerAgent#1/);
@@ -475,6 +476,20 @@ Broken {{ missing_var }}
       action: 'rename',
       title: '#1 · Ship planner',
       clientRequestId: 'rename:Acme/PowerAgent#1:2026-12-09T04:00:00Z',
+    },
+  });
+  assert.deepEqual(plan1.body.data.actions[2].tool_calls[3], {
+    tool: 't3_thread_group',
+    arguments: {
+      threadId: '$launched.threadId',
+      action: 'ungroup',
+    },
+  });
+  assert.deepEqual(plan1.body.data.actions[2].tool_calls[4], {
+    tool: 't3_thread_organize',
+    arguments: {
+      threadId: '$launched.threadId',
+      action: 'unpin',
     },
   });
   assert.equal('projectId' in plan1.body.data.actions[2].tool_calls[0].arguments, false);
@@ -928,11 +943,19 @@ Work on {{ issue.identifier }}
     (a) => a.action === 'dispatch' && a.issue_ref === 'Acme/PowerAgent#20'
   );
   assert.equal(dispatch20.worker, 'kang');
-  assert.equal(dispatch20.tool_calls.length, 2);
+  assert.equal(dispatch20.tool_calls.length, 4);
   assert.equal(dispatch20.tool_calls[0].arguments.environmentId, 'env-kang-smoke');
   assert.equal(dispatch20.tool_calls[0].arguments.projectId, 'proj-kang');
   assert.equal(dispatch20.tool_calls[1].tool, 't3_thread_update');
   assert.equal(dispatch20.tool_calls[1].arguments.environmentId, 'env-kang-smoke');
+  assert.deepEqual(dispatch20.tool_calls[2], {
+    tool: 't3_thread_group',
+    arguments: { threadId: '$launched.threadId', action: 'ungroup', environmentId: 'env-kang-smoke' },
+  });
+  assert.deepEqual(dispatch20.tool_calls[3], {
+    tool: 't3_thread_organize',
+    arguments: { threadId: '$launched.threadId', action: 'unpin', environmentId: 'env-kang-smoke' },
+  });
   assert.equal(mwPlan.body.data.summary.workers[0].id, 'ming');
   assert.equal(mwPlan.body.data.summary.workers[0].used, 1);
   assert.equal(mwPlan.body.data.summary.workers[1].id, 'kang');
@@ -941,6 +964,62 @@ Work on {{ issue.identifier }}
     false,
     'Blocked Todo issue #21 must not be dispatched while blocker #20 is OPEN'
   );
+  const mergingWorkflowPath = join(dir, 'MERGING_WORKFLOW.md');
+  await writeFile(mergingWorkflowPath, `---
+t3:
+  repository: Acme/PowerAgent
+  project_id: ${PROJECT_ID}
+  endpoint: ${endpoint}
+  max_concurrent_agents: 10
+  states:
+    dispatch: [Todo]
+    in_progress: [In Progress]
+    resume: [Rework]
+    merging: [Merging]
+    hold: [In Review, Test]
+    terminal: [Done]
+---
+Work on {{ issue.identifier }}
+`);
+  const beforeMergingWrites = mutationsCount;
+  for (const args of [
+    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'In Review', '--to', 'Merging'],
+    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'Merging', '--to', 'Merging'],
+    ['issue', 'enroll', 'Acme/PowerAgent#77', '--status', ' merging '],
+    ['issue', 'create', '--title', 'Must not create', '--body', 'Synthetic', '--status', 'MERGING'],
+    ['issue', 'status', 'Acme/PowerAgent#1', '--from', 'In Review', '--to', ' test '],
+    ['issue', 'enroll', 'Acme/PowerAgent#77', '--status', 'TEST'],
+    ['issue', 'create', '--title', 'Must not bypass', '--body', 'Synthetic', '--status', 'Test'],
+  ]) {
+    const denied = await runCli(['--workflow', mergingWorkflowPath, ...args]);
+    assert.equal(denied.code, 5);
+    assert.equal(denied.body.error.code, 'transition_not_allowed');
+  }
+  assert.equal(mutationsCount, beforeMergingWrites);
+  const mergingNumbers = [80, 81];
+  for (const number of mergingNumbers) {
+    issuesState.set(number, { id: `I_${number}`, number, title: 'Merge candidate', body: 'Synthetic',
+      issueState: 'OPEN', status: 'Merging', statusUpdatedAt: `2026-12-09T${number === 80 ? '10' : '11'}:00:00Z`,
+      itemId: `PVTI_${number}`, assignees: [] });
+  }
+  const mergeThreads = mergingNumbers.map((number) => ({ threadId: `lead-${number}`, managed: true,
+    issue_ref: `Acme/PowerAgent#${number}`, issues: [{ scope: 'Acme/PowerAgent', key: `${number}` }],
+    status: 'idle', updatedAt: '2026-12-09T09:00:00Z' }));
+  const mergePlan = await runCli(['--workflow', mergingWorkflowPath, 'plan', '--threads', '-'], JSON.stringify(mergeThreads));
+  assert.equal(mergePlan.code, 0);
+  const merges = mergePlan.body.data.actions.filter((action) => action.phase === 'merging');
+  assert.equal(merges.length, 1);
+  assert.equal(merges[0].thread_id, 'lead-80');
+  assert.equal(merges[0].tool_calls[0].tool, 't3_thread_send');
+  assert.equal(merges[0].tool_calls[0].arguments.clientRequestId, 'merge:Acme/PowerAgent#80:2026-12-09T10:00:00Z');
+  assert.match(merges[0].tool_calls[0].arguments.message, /WORKFLOW.md Merging contract/);
+  mergeThreads[1].updatedAt = '2026-12-09T11:30:00Z';
+  const uncertainPlan = await runCli(['--workflow', mergingWorkflowPath, 'plan', '--threads', '-'], JSON.stringify(mergeThreads));
+  assert.equal(uncertainPlan.code, 0);
+  assert.equal(uncertainPlan.body.data.actions.some((action) => action.phase === 'merging'), false);
+  assert.ok(uncertainPlan.body.data.actions.some((action) => action.reason === 'merging_outcome_pending' && action.issue_ref === 'Acme/PowerAgent#81'));
+  assert.equal(mutationsCount, beforeMergingWrites);
+
 } finally {
   server.close();
   await rm(dir, { recursive: true, force: true });

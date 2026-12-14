@@ -136,8 +136,11 @@ defmodule SymphonyT3.Plan do
     conflict_reports = build_conflict_reports(conflicted_threads)
     report_actions = conflict_reports ++ build_report_actions(sorted_issues, healthy_owned, owned_by_ref, config)
 
+    {merging_actions, slots_after_merging, skipped_merging} =
+      build_merging_actions(sorted_issues, owned_by_ref, config, initial_slots, unavailable_set)
+
     {resume_actions, slots_after_resume, skipped_resume} =
-      build_resume_actions(sorted_issues, owned_by_ref, config, initial_slots, unavailable_set)
+      build_resume_actions(sorted_issues, owned_by_ref, config, slots_after_merging, unavailable_set)
 
     {dispatch_actions, final_slots, skipped_dispatch} =
       build_dispatch_actions(
@@ -153,7 +156,8 @@ defmodule SymphonyT3.Plan do
     {repair_actions, repair_reports} = build_repair_actions(sorted_issues, owned_by_ref, config, unavailable_set)
 
     actions =
-      repair_actions ++ release_actions ++ repair_reports ++ report_actions ++ resume_actions ++ dispatch_actions
+      repair_actions ++
+        release_actions ++ repair_reports ++ report_actions ++ merging_actions ++ resume_actions ++ dispatch_actions
 
     summary =
       build_summary(
@@ -166,10 +170,11 @@ defmodule SymphonyT3.Plan do
         final_slots,
         %{
           dispatched: length(dispatch_actions),
-          resumed: length(resume_actions),
+          resumed: length(resume_actions) + Enum.count(merging_actions, &(&1.action == "resume")),
           released: length(release_actions),
-          reported: length(report_actions) + length(repair_reports),
-          skipped_capacity: skipped_resume + skipped_dispatch
+          reported:
+            length(report_actions) + length(repair_reports) + Enum.count(merging_actions, &(&1.action == "report")),
+          skipped_capacity: skipped_merging + skipped_resume + skipped_dispatch
         }
       )
 
@@ -763,7 +768,7 @@ defmodule SymphonyT3.Plan do
           |> maybe_put_worker(worker_id, config)
         ]
 
-      repair == :link or role_for(issue, config) == :resume ->
+      repair == :link or role_for(issue, config) in [:resume, :merging] ->
         [%{action: "report", issue_ref: issue.ref, thread_id: id, reason: "repair_deferred"}]
 
       true ->
@@ -886,6 +891,116 @@ defmodule SymphonyT3.Plan do
     else
       []
     end
+  end
+
+  defp build_merging_actions(issues, threads_by_ref, config, slots, unavailable_set) do
+    candidates =
+      issues
+      |> Enum.filter(&(&1.issue_state == "OPEN" and role_for(&1, config) == :merging))
+      |> Enum.sort_by(&{merging_revision(&1), &1.number})
+
+    unresolved =
+      Enum.find(candidates, fn issue ->
+        threads = Map.get(threads_by_ref, issue.ref, [])
+        Enum.any?(threads, &(not merging_thread_predates_entry?(issue, &1)))
+      end)
+
+    unsettled_hold = Enum.find_value(issues, &unsettled_hold_owner(&1, threads_by_ref, config))
+
+    case candidates do
+      [] ->
+        {[], slots, 0}
+
+      [first | _] ->
+        cond do
+          MapSet.size(unavailable_set) > 0 ->
+            {[merging_report(first, "merging_worker_unavailable")], slots, 0}
+
+          unsettled_hold ->
+            {issue, thread} = unsettled_hold
+            report = merging_report(issue, "merging_hold_activity_pending") |> Map.put(:thread_id, thread.thread_id)
+            {[report], slots, 0}
+
+          unresolved ->
+            attached = Map.get(threads_by_ref, unresolved.ref, [])
+            report = merging_report(unresolved, "merging_outcome_pending")
+            blocking_thread = Enum.find(attached, &(not merging_thread_predates_entry?(unresolved, &1)))
+            report = Map.put(report, :thread_id, blocking_thread.thread_id)
+            {[report], slots, 0}
+
+          true ->
+            schedule_merging(first, Map.get(threads_by_ref, first.ref, []), config, slots)
+        end
+    end
+  end
+
+  defp unsettled_hold_owner(issue, threads_by_ref, config) do
+    if issue.issue_state == "OPEN" and role_for(issue, config) == :hold do
+      threads = Map.get(threads_by_ref, issue.ref, [])
+
+      case Enum.find(threads, &(&1.status in ["running", "error"])) do
+        nil -> nil
+        thread -> {issue, thread}
+      end
+    end
+  end
+
+  defp merging_revision(issue) do
+    case parse_iso8601(Map.get(issue, :status_updated_at)) do
+      %DateTime{} = revision -> DateTime.to_unix(revision, :microsecond)
+      nil -> 0
+    end
+  end
+
+  defp merging_thread_predates_entry?(issue, thread) do
+    case {Map.get(thread, :updated_at), parse_iso8601(Map.get(issue, :status_updated_at))} do
+      {%DateTime{} = thread_dt, %DateTime{} = status_dt} ->
+        thread.status == "idle" and DateTime.compare(thread_dt, status_dt) == :lt
+
+      _ ->
+        false
+    end
+  end
+
+  defp schedule_merging(issue, attached, config, slots) do
+    case {issue_matches_assignees?(issue, config), attached} do
+      {true, [thread]} ->
+        schedule_merging_owner(issue, thread, config, slots)
+
+      _ ->
+        {[merging_report(issue, "merging_owner_missing_or_ambiguous")], slots, 0}
+    end
+  end
+
+  defp schedule_merging_owner(issue, thread, config, slots) do
+    worker_id = thread_worker_id(thread, config)
+
+    cond do
+      not resumable_owner?(thread) or Map.has_key?(thread, :repair) or conflicted?(thread) ->
+        {[merging_report(issue, "merging_owner_conflict")], slots, 0}
+
+      Map.fetch!(slots, worker_id) == 0 ->
+        {[], slots, 1}
+
+      true ->
+        action =
+          %{
+            action: "resume",
+            phase: "merging",
+            issue_ref: issue.ref,
+            thread_id: thread.thread_id,
+            status: issue.state,
+            status_updated_at: issue.status_updated_at,
+            client_request_id: "merge:#{issue.ref}:#{issue.status_updated_at}"
+          }
+          |> maybe_put_worker(worker_id, config)
+
+        {[action], Map.update!(slots, worker_id, &(&1 - 1)), 0}
+    end
+  end
+
+  defp merging_report(issue, reason) do
+    %{action: "report", issue_ref: issue.ref, thread_id: nil, reason: reason}
   end
 
   defp build_resume_actions(sorted_issues, threads_by_ref, config, initial_slots, unavailable_set) do
@@ -1213,6 +1328,20 @@ defmodule SymphonyT3.Plan do
       }
       |> maybe_put_arg("environmentId", worker.environment_id)
 
+    ungroup_args =
+      %{
+        "threadId" => "$launched.threadId",
+        "action" => "ungroup"
+      }
+      |> maybe_put_arg("environmentId", worker.environment_id)
+
+    unpin_args =
+      %{
+        "threadId" => "$launched.threadId",
+        "action" => "unpin"
+      }
+      |> maybe_put_arg("environmentId", worker.environment_id)
+
     link_calls =
       if is_binary(worker.environment_id) do
         []
@@ -1226,7 +1355,12 @@ defmodule SymphonyT3.Plan do
 
     tool_calls =
       [%{tool: "t3_thread_launch", arguments: launch_args}] ++
-        link_calls ++ [%{tool: "t3_thread_update", arguments: rename_args}]
+        link_calls ++
+        [
+          %{tool: "t3_thread_update", arguments: rename_args},
+          %{tool: "t3_thread_group", arguments: ungroup_args},
+          %{tool: "t3_thread_organize", arguments: unpin_args}
+        ]
 
     Map.put(action, :tool_calls, tool_calls)
   end
@@ -1306,6 +1440,23 @@ defmodule SymphonyT3.Plan do
 
     "Remote worker (`#{worker.id}`): before editing code, call local `link_issue(url: \"#{action.url}\")` so T3 displays the issue link on this thread.\n" <>
       cli_note <> "\n"
+  end
+
+  defp build_resume_message(%{phase: "merging"} = action, _config, workflow_path, worker) do
+    cli_prefix = worker_cli_prefix(worker, workflow_path)
+
+    """
+    Issue #{action.issue_ref} entered #{action.status} at status_updated_at #{action.status_updated_at}.
+    Continue only in this original managed Lead thread #{action.thread_id} and its bound worktree. Keep the issue in #{action.status} during this merge attempt.
+    Follow the repository WORKFLOW.md Merging contract, including the current candidate helper and guard bound to this exact status_updated_at and the exact current candidate.
+    Read back the current board state and approval cycle. Validate explicit human authorization for the repository, PR, base and head SHA before any merge. This wake-up and the board state alone do not grant authorization. Never grant or fabricate approval.
+    Do not modify source, configuration or the candidate in Merging. Use power-land only when the contract authorizes it and all eligibility checks pass.
+    Before any merge, reconcile prior attempts against the current remote PR and target branch. If an attempt's outcome is unknown, reconcile only. Do not retry or issue a duplicate merge after interruption.
+    Use this worker's Symphony CLI for status updates: #{cli_prefix}
+    Only a verified merge advances Merging to Test through the Symphony CLI. Changed source or manual feedback returns to In Review or Rework as the contract requires. Never advance to Done or close the issue.
+    If authorization, candidate binding, guard evidence or outcome cannot be verified, keep Merging and report the blocker for reconciliation.
+    """
+    |> String.trim()
   end
 
   defp build_resume_message(action, config, workflow_path, worker) do

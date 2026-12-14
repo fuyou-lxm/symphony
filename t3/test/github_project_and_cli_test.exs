@@ -625,6 +625,90 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     """
   end
 
+  test "all status-writing commands reject configured Merging before any tracker request", ctx do
+    text = File.read!(ctx.workflow_path)
+    File.write!(ctx.workflow_path, String.replace(text, "resume: [Rework]", "resume: [Rework]\n    merging: [Merging]"))
+
+    for status <- ["Merging", " merging ", "MERGING"] do
+      for args <- [
+            ["issue", "status", "Acme/PowerAgent#10", "--from", "In Review", "--to", status],
+            ["issue", "status", "Acme/PowerAgent#10", "--from", "Merging", "--to", status],
+            ["issue", "create", "--title", "Unauthorized merge", "--body", "Synthetic body", "--status", status],
+            ["issue", "enroll", "Acme/PowerAgent#10", "--status", status]
+          ] do
+        assert {:error, :transition_not_allowed, _, %{role: :merging}} =
+                 CLI.evaluate(["--workflow", ctx.workflow_path | args])
+      end
+    end
+
+    assert Agent.get(ctx.agent, & &1.queries) == []
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+    assert Agent.get(ctx.agent, & &1.created_issues) == []
+  end
+
+  test "enabled Merging requires its role for every CLI path into Test", ctx do
+    File.write!(
+      ctx.workflow_path,
+      String.replace(File.read!(ctx.workflow_path), "resume: [Rework]", "resume: [Rework]\n    merging: [Merging]")
+    )
+
+    for target <- ["Test", " test ", "TEST"] do
+      for args <- [
+            ["issue", "status", "Acme/PowerAgent#10", "--from", "In Review", "--to", target],
+            ["issue", "status", "Acme/PowerAgent#10", "--from", "In Progress", "--to", target],
+            ["issue", "create", "--title", "No bypass", "--body", "Synthetic", "--status", target],
+            ["issue", "enroll", "Acme/PowerAgent#10", "--status", target]
+          ] do
+        assert {:error, :transition_not_allowed, _, %{required_from_role: :merging}} =
+                 CLI.evaluate(["--workflow", ctx.workflow_path | args])
+      end
+    end
+
+    assert Agent.get(ctx.agent, & &1.queries) == []
+
+    Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, "Merging")]})
+
+    assert {:ok, %{to: "Test", changed: true}} =
+             CLI.evaluate([
+               "--workflow",
+               ctx.workflow_path,
+               "issue",
+               "status",
+               "Acme/PowerAgent#10",
+               "--from",
+               " merging ",
+               "--to",
+               " test "
+             ])
+  end
+
+  test "disabled Merging preserves the legacy In Review to Test transition", ctx do
+    Agent.update(ctx.agent, &%{&1 | items: [project_item("PVTI_10", 10, "In Review")]})
+
+    assert {:ok, %{to: "Test", changed: true}} =
+             GitHubProject.set_status(ctx.config, "Acme/PowerAgent#10", "In Review", "Test")
+  end
+
+  test "Merging can leave for Test, In Review or Rework but never Done", ctx do
+    config = %{
+      ctx.config
+      | states: Map.put(ctx.config.states, :merging, ["Merging"]),
+        state_roles: Map.put(ctx.config.state_roles, "merging", {:merging, "Merging"})
+    }
+
+    for target <- ["Test", "In Review", "Rework"] do
+      Agent.update(ctx.agent, fn state ->
+        %{state | items: [project_item("PVTI_10", 10, "Merging")]}
+      end)
+
+      assert {:ok, %{to: ^target, changed: true}} =
+               GitHubProject.set_status(config, "Acme/PowerAgent#10", "Merging", target)
+    end
+
+    assert {:error, :transition_not_allowed, _, %{role: :terminal}} =
+             GitHubProject.set_status(config, "Acme/PowerAgent#10", "Merging", "Done")
+  end
+
   test "doctor verifies paginated project fields, status_field_id, options, runtime, and failure modes", ctx do
     assert {:ok, report} = CLI.evaluate(["--workflow", ctx.workflow_path, "doctor"])
     assert report.project_id == "PVT_1"
@@ -1407,6 +1491,20 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
                      "title" => "#10 · Implement V3",
                      "clientRequestId" => "rename:Acme/PowerAgent#10:2026-12-09T03:00:00Z"
                    }
+                 },
+                 %{
+                   tool: "t3_thread_group",
+                   arguments: %{
+                     "threadId" => "$launched.threadId",
+                     "action" => "ungroup"
+                   }
+                 },
+                 %{
+                   tool: "t3_thread_organize",
+                   arguments: %{
+                     "threadId" => "$launched.threadId",
+                     "action" => "unpin"
+                   }
                  }
                ]
              }
@@ -1440,7 +1538,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     StringIO.close(stdin_io)
 
-    assert {:ok, %{actions: [%{action: "dispatch", issue_ref: "Acme/PowerAgent#10", tool_calls: [_, _, _]}]}} =
+    assert {:ok, %{actions: [%{action: "dispatch", issue_ref: "Acme/PowerAgent#10", tool_calls: [_, _, _, _, _]}]}} =
              stdin_plan
 
     {:ok, bad_stdin_io} = StringIO.open("{bad-json")
@@ -1590,12 +1688,22 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert only_dispatch_10.issue_ref == "Acme/PowerAgent#10"
     assert only_dispatch_10.launch_title == "[Acme/PowerAgent#10]"
     assert only_dispatch_10.title == "K-10 · Implement V3"
-    [launch_call, link_call, rename_call] = only_dispatch_10.tool_calls
+    [launch_call, link_call, rename_call, ungroup_call, unpin_call] = only_dispatch_10.tool_calls
     assert launch_call.arguments["title"] == "[Acme/PowerAgent#10]"
     assert launch_call.arguments["projectId"] == "proj-komp-target"
     assert link_call.arguments["projectId"] == "proj-komp-target"
     assert rename_call.arguments["action"] == "rename"
     assert rename_call.arguments["title"] == "K-10 · Implement V3"
+
+    assert ungroup_call == %{
+             tool: "t3_thread_group",
+             arguments: %{"threadId" => "$launched.threadId", "action" => "ungroup"}
+           }
+
+    assert unpin_call == %{
+             tool: "t3_thread_organize",
+             arguments: %{"threadId" => "$launched.threadId", "action" => "unpin"}
+           }
 
     assert {:ok, %{ref: "Acme/PowerAgent#10", attempt: nil, prompt: prompt_first}} =
              CLI.evaluate(["--workflow", ctx.workflow_path, "prompt", "Acme/PowerAgent#10"])
