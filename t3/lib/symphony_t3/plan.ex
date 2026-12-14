@@ -136,11 +136,11 @@ defmodule SymphonyT3.Plan do
     conflict_reports = build_conflict_reports(conflicted_threads)
     report_actions = conflict_reports ++ build_report_actions(sorted_issues, healthy_owned, owned_by_ref, config)
 
-    {merging_actions, slots_after_merging, skipped_merging} =
-      build_merging_actions(sorted_issues, owned_by_ref, config, initial_slots, unavailable_set)
+    merging_actions =
+      build_merging_actions(sorted_issues, owned_by_ref, config, unavailable_set)
 
     {resume_actions, slots_after_resume, skipped_resume} =
-      build_resume_actions(sorted_issues, owned_by_ref, config, slots_after_merging, unavailable_set)
+      build_resume_actions(sorted_issues, owned_by_ref, config, initial_slots, unavailable_set)
 
     {dispatch_actions, final_slots, skipped_dispatch} =
       build_dispatch_actions(
@@ -174,7 +174,7 @@ defmodule SymphonyT3.Plan do
           released: length(release_actions),
           reported:
             length(report_actions) + length(repair_reports) + Enum.count(merging_actions, &(&1.action == "report")),
-          skipped_capacity: skipped_merging + skipped_resume + skipped_dispatch
+          skipped_capacity: skipped_resume + skipped_dispatch
         }
       )
 
@@ -893,7 +893,7 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp build_merging_actions(issues, threads_by_ref, config, slots, unavailable_set) do
+  defp build_merging_actions(issues, threads_by_ref, config, unavailable_set) do
     candidates =
       issues
       |> Enum.filter(&open_matching_role?(&1, config, :merging))
@@ -909,31 +909,30 @@ defmodule SymphonyT3.Plan do
 
     case {candidates, unresolved} do
       {[], nil} ->
-        {[], slots, 0}
+        []
 
       {[], blocking} ->
-        {[merging_pending_report(blocking, threads_by_ref)], slots, 0}
+        [merging_pending_report(blocking, threads_by_ref)]
 
       {[first | _], blocking} ->
-        decide_merging_candidate(first, blocking, unsettled_hold, threads_by_ref, config, slots, unavailable_set)
+        decide_merging_candidate(first, blocking, unsettled_hold, threads_by_ref, config, unavailable_set)
     end
   end
 
-  defp decide_merging_candidate(first, unresolved, unsettled_hold, threads_by_ref, config, slots, unavailable_set) do
+  defp decide_merging_candidate(first, unresolved, unsettled_hold, threads_by_ref, config, unavailable_set) do
     cond do
       MapSet.size(unavailable_set) > 0 ->
-        {[merging_report(first, "merging_worker_unavailable")], slots, 0}
+        [merging_report(first, "merging_worker_unavailable")]
 
       unsettled_hold ->
         {issue, thread} = unsettled_hold
-        report = merging_report(issue, "merging_hold_activity_pending") |> Map.put(:thread_id, thread.thread_id)
-        {[report], slots, 0}
+        [merging_report(issue, "merging_hold_activity_pending") |> Map.put(:thread_id, thread.thread_id)]
 
       unresolved ->
-        {[merging_pending_report(unresolved, threads_by_ref)], slots, 0}
+        [merging_pending_report(unresolved, threads_by_ref)]
 
       true ->
-        schedule_merging(first, Map.get(threads_by_ref, first.ref, []), config, slots)
+        schedule_merging(first, Map.get(threads_by_ref, first.ref, []), config)
     end
   end
 
@@ -1004,36 +1003,31 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp schedule_merging(issue, [thread], config, slots),
-    do: schedule_merging_owner(issue, thread, config, slots)
+  defp schedule_merging(issue, [thread], config),
+    do: schedule_merging_owner(issue, thread, config)
 
-  defp schedule_merging(issue, _attached, _config, slots),
-    do: {[merging_report(issue, "merging_owner_missing_or_ambiguous")], slots, 0}
+  defp schedule_merging(issue, _attached, _config),
+    do: [merging_report(issue, "merging_owner_missing_or_ambiguous")]
 
-  defp schedule_merging_owner(issue, thread, config, slots) do
+  defp schedule_merging_owner(issue, thread, config) do
     worker_id = thread_worker_id(thread, config)
 
-    cond do
-      not resumable_owner?(thread) or Map.has_key?(thread, :repair) or conflicted?(thread) ->
-        {[merging_report(issue, "merging_owner_conflict")], slots, 0}
+    if not resumable_owner?(thread) or Map.has_key?(thread, :repair) or conflicted?(thread) do
+      [merging_report(issue, "merging_owner_conflict")]
+    else
+      action =
+        %{
+          action: "resume",
+          phase: "merging",
+          issue_ref: issue.ref,
+          thread_id: thread.thread_id,
+          status: issue.state,
+          status_updated_at: issue.status_updated_at,
+          client_request_id: "merge:#{issue.ref}:#{issue.status_updated_at}"
+        }
+        |> maybe_put_worker(worker_id, config)
 
-      Map.fetch!(slots, worker_id) == 0 ->
-        {[], slots, 1}
-
-      true ->
-        action =
-          %{
-            action: "resume",
-            phase: "merging",
-            issue_ref: issue.ref,
-            thread_id: thread.thread_id,
-            status: issue.state,
-            status_updated_at: issue.status_updated_at,
-            client_request_id: "merge:#{issue.ref}:#{issue.status_updated_at}"
-          }
-          |> maybe_put_worker(worker_id, config)
-
-        {[action], Map.update!(slots, worker_id, &(&1 - 1)), 0}
+      [action]
     end
   end
 

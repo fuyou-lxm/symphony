@@ -2007,7 +2007,7 @@ defmodule SymphonyT3.PlanTest do
     assert [%{action: "resume", issue_ref: "Acme/PowerAgent#1"}] = result.actions
   end
 
-  test "Merging fails closed on missing revision, missing or duplicate owners, conflicts and capacity" do
+  test "Merging fails closed on missing revision, missing or duplicate owners and conflicts, while using a dedicated global serial lane" do
     config = merging_config()
     candidate = issue(1, "Merging", status_updated_at: "2026-12-09T10:00:00Z")
 
@@ -2029,8 +2029,28 @@ defmodule SymphonyT3.PlanTest do
 
     full = merging_config(%{"max_concurrent_agents" => 1})
     result = Plan.compute([candidate, issue(2, "In Progress")], [merge_owner(1), merge_owner(2)], full)
-    assert result.actions == []
-    assert result.summary.skipped_capacity == 1
+    assert [%{action: "resume", phase: "merging", thread_id: "lead-1"}] = result.actions
+    assert result.summary.resumed == 1
+    assert result.summary.skipped_capacity == 0
+    assert result.summary.available_slots_before == 0
+    assert result.summary.available_slots_after == 0
+
+    with_todo = merging_config(%{"max_concurrent_agents" => 2})
+
+    mixed =
+      Plan.compute(
+        [candidate, issue(2, "In Progress"), issue(3, "Todo")],
+        [merge_owner(1), merge_owner(2)],
+        with_todo
+      )
+
+    assert [
+             %{action: "resume", phase: "merging", thread_id: "lead-1"},
+             %{action: "dispatch", issue_ref: "Acme/PowerAgent#3"}
+           ] = mixed.actions
+
+    assert mixed.summary.available_slots_before == 1
+    assert mixed.summary.available_slots_after == 0
   end
 
   test "Merging across workers keeps one global lane and sends the original remote CLI contract" do
