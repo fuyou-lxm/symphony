@@ -195,8 +195,10 @@ PowerAgent 模板将冲突仲裁和独立审查分成两次委派。Lead 仍由 
 
 | 用途 | T3 role | 首选 | 备用 |
 | --- | --- | --- | --- |
-| Arbiter 在改动前判断双方意图和冲突风险 | `research` | GPT-6.3 Astra High | 无。不可用、证据不足或高风险时转人工决策 |
+| Arbiter 在改动前判断双方意图和冲突风险 | `research` | GPT-6.3 Astra High | Gemini 4 Carbon High |
 | Reviewer 审查验证后的候选 SHA | `review` | GPT-6.3 Astra High | 按仓库允许的条件依次使用 GPT-6.2 Astra High、Gemini 4 Carbon High |
+
+仅当预检确认 Astra High 不可用，或服务方明确报告容量不足、额度耗尽时，Arbiter 才能切换到 Carbon High 一次。先确认原任务已停止或未启动，沿用相同的提交和证据，记录切换原因及实际模型。超时、认证失败、原因不明的 429 均不触发切换。高风险、意图不明、证据不足或无法确认执行结果时，转入 `In Review` 由人工决策，禁止换模型推翻已有裁决。
 
 部署模板前，核对每台执行机上 KOMP 的 `team-models.md`。如存在 Reviewer 覆盖，整行使用以下顺序。Arbiter 是模板中的任务名，旧版 KOMP 不识别 `arbiter:` 配置键。
 

@@ -65,9 +65,14 @@ CONTEXT
 Keep the original Lead and the repository Builder slot. Check capabilities on the executing worker. Use these `delegate_task` fields with a self-contained, read-only `task` for each role. Include the repository, PR, exact commits, relevant requirements and evidence. Never give either role permission to edit, merge or change tracker state.
 
 - Arbiter dispatch: `{"role":"research","isolation":"shared","target":{"providerInstanceId":"codex","model":"gpt-6.3-astra","options":{"reasoningEffort":"high"}}}`
+- Arbiter fallback: `{"role":"research","isolation":"shared","target":{"providerInstanceId":"antigravity","model":"gemini-4-carbon","options":{"thought_level":"high"}}}`
 - Reviewer dispatch: `{"role":"review","isolation":"shared","target":{"providerInstanceId":"codex","model":"gpt-6.3-astra","options":{"reasoningEffort":"high"}}}`
 
-Before preparing a merge candidate in `In Progress`, check the fetched source and target with `symphony-t3 merge preflight <repo> <source-sha> <target-sha>`. On conflict, ask the Arbiter to assess both intents, merge base, paths and required tests before any resolution. The Arbiter has no fallback. Escalate high risk, unavailable or unverified execution, ambiguous intent or missing evidence to `In Review`. Reassess if either SHA changes. An Arbiter recommendation grants no merge authority. Only proceed with Builder repair when permitted by the target repository's workflow and the remaining round budget.
+Before preparing a merge candidate in `In Progress`, check the fetched source and target with `symphony-t3 merge preflight <repo> <source-sha> <target-sha>`. On conflict, ask the Arbiter to assess both intents, merge base, paths and required tests before any resolution.
+
+For the Arbiter, use Carbon High once only if the capability check shows Astra High is unavailable or the provider explicitly reports insufficient capacity or exhausted quota. A timeout, authentication failure or unexplained HTTP 429 does not qualify. Confirm no primary task is active, reuse the same commits and evidence, and record the trigger and actual model. Never switch models to overturn a verdict.
+
+Escalate high risk, ambiguous intent or missing evidence to `In Review`. Do the same if execution is unverified or no eligible model can complete the assessment. Reassess if either SHA changes. An Arbiter recommendation grants no merge authority. Only proceed with Builder repair when permitted by the target repository's workflow and the remaining round budget.
 
 After a repair, verify the new SHA and request a fresh independent Reviewer task on that SHA. Never reuse the Arbiter task or count its verdict as review. For all reviews, prefer `codex/gpt-6.3-astra @high -> codex/gpt-6.2-astra @high -> antigravity/gemini-4-carbon @high`. Follow the repository's fallback conditions, rebuild provider-specific options and record the actual model. Use the existing `Merging` guard and conflict exit rules for candidates already in the queue.
 
