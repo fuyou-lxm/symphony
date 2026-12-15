@@ -6,8 +6,20 @@
 
 1. 原 Lead 在回归开始前冻结完整 Issue、当前 Project 的 `Merging → Test` 事件、已合并 SHA、指定实例和必测范围。保存原 Lead 的 worker 与 thread ID。待评审归档的计划还须包含 GitHub 的 `projectItemId` 和原 Lead 的 `leadThreadId`。若计划指定了非空的 `projectId`，须与 GitHub Project 一致。后续 master、单项指标和失败归因标签均不能替代冻结记录。
 2. Verifier 核对实际部署、真实业务、上下游构建、完整结果和清理。沿用 [归档要求](README.md#真实环境回归证据)，先运行 KOMP 的 `check-evidence-archive.mjs <归档绝对路径>`。只有真实回归 PASS 且必测项全通过，才能发布就绪标记。采集器保留 `review: {"decision":"pending","reviewer":null,"artifacts":[]}`，不得自行批准。待评审归档只允许唤醒原 Lead 复核。已经过评审的完整 `accepted` 归档也可沿用。
-3. 为 ming 的唯一控制目录准备一个完整的归档子目录。若原 Lead 在 kang，先把相同归档交付到 kang 并核验，再把可供检查的完整副本交给 ming。只传路径、摘要、Jenkins 链接或聊天消息均不足以触发。子目录应使用规范绝对路径，目录权限 0700，文件 0600。运行 ID、实例和线程标识使用字母数字及 `_:.%=-`，路径段使用字母数字及 `_.+-`。
-4. 在同一文件系统的隐藏暂存目录完成写入和校验。最后添加下列 `ready.json`，再把目录原子改名为控制目录下的可见直接子目录。封存后不可覆写。标记不列入清单，`manifestSha256` 是原始 `manifest.json` 文件字节的小写 SHA-256。保留原始凭据在受保护的执行环境中，归档只收脱敏证据。
+3. 在原 Lead 主机保留 KOMP 的不可变原件 `runs/<runId>/`。为 ming 的唯一控制目录准备一份完整副本。若原 Lead 在 kang，先把相同归档交付到 kang 并核验，再把可供检查的完整副本交给 ming。只传路径、摘要、Jenkins 链接或聊天消息均不足以触发。子目录应使用规范绝对路径，目录权限 0700，文件 0600。运行 ID、实例和线程标识使用字母数字及 `_:.%=-`，路径段使用字母数字及 `_.+-`。
+4. 在收件箱的隐藏暂存目录完成副本写入和校验。最后添加下列 `ready.json`，再把目录原子改名为控制目录下的可见直接子目录。封存后不可覆写。标记不列入清单，`manifestSha256` 是原始 `manifest.json` 文件字节的小写 SHA-256。保留原始凭据在受保护的执行环境中，归档只收脱敏证据。
+
+### 从 KOMP 生成标记
+
+取 KOMP `collect` 返回的单条 JSON 结果或索引中对应的一条记录。原件须在原 Lead 主机通过 KOMP 校验，且原 Lead 可读。在控制机的 `t3/` 目录执行以下命令。传入的 `stage` 是已经复制完整、尚未发布的独立隐藏目录。使用工作流中的 GitHub Project 节点和已核实的原 Lead 机器 ID，单机无 workers 时使用 `default`。
+
+```bash
+umask 077
+marker=$(node scripts/qa-ready.mjs "$project_id" "$worker" "$stage" < "$projection") &&
+  (set -C && printf '%s\n' "$marker" > "$stage/ready.json")
+```
+
+仅在命令退出 0 且复核副本通过后原子发布。生成器从冻结计划获取 `threadId`，核对投影、计划与清单摘要，只输出标记。它不复制附件、不操作看板、不发送消息。禁止向原始归档添加 `ready.json`，KOMP 会拒绝清单外的文件。原 Lead 从 `archiveDirectory` 评审原件并在原有目录结构中创建副本。
 
 以下为虚构示例。实际字段须取自本轮观测。
 
@@ -26,11 +38,11 @@
   "outcome": "PASS",
   "worker": "kang",
   "threadId": "mcp:launch:original",
-  "workerArchive": "/private/qa/run-248-01"
+  "archiveDirectory": "/private/qa/runs/run-248-01"
 }
 ```
 
-KOMP 将冻结计划的 `leadThreadId` 写入 `threadId`，从原 Lead 的机器归属获取 `worker`，从工作流确认 GitHub Project 节点 `projectId`。可选的 `reviewDecision`、`planSha256` 和 `outcome` 必须与清单及实际回归结果一致。单独的 `archiveDirectory` 无法替代控制目录中的归档或远端路径。线程快照的 `projectId` 对应该 worker 的 T3 项目。ming 本地使用实际归档目录，省略 `workerArchive`。远端必须提供原机可读的绝对路径，原 Lead 须复算摘要。单 worker 未设置 workers 时使用 `default`。
+待评审归档必须提供原 Lead 主机上的绝对路径。兼容旧的 `workerArchive`，同时提供两个字段时要求一致。ming 为原 Lead 主机时，规划和领取均校验原件与副本，拒绝收件箱内部路径、附件变化和清单摘要不一致。kang 为原 Lead 主机时，ming 校验本地副本，原 Lead 在 kang 复核原件及摘要。旧的本地已评审归档未指定路径时，仍使用原有的本地交接方式。线程快照内的 `projectId` 对应该机器的 T3 项目，与标记里的 GitHub Project 节点分开核验。
 
 ## 编排器与原 Lead
 
