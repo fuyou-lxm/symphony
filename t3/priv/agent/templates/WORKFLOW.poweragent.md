@@ -70,11 +70,19 @@ Keep the original Lead and the repository Builder slot. Check capabilities on th
 
 Before preparing a merge candidate in `In Progress`, check the fetched source and target with `symphony-t3 merge preflight <repo> <source-sha> <target-sha>`. On conflict, ask the Arbiter to assess both intents, merge base, paths and required tests before any resolution.
 
-For the Arbiter, use Carbon High once only if the capability check shows Astra High is unavailable or the provider explicitly reports insufficient capacity or exhausted quota. A timeout, authentication failure or unexplained HTTP 429 does not qualify. Confirm no primary task is active, reuse the same commits and evidence, and record the trigger and actual model. Never switch models to overturn a verdict.
+For merge conflicts only, use Carbon High once only if the capability check shows Astra High is unavailable or the provider explicitly reports insufficient capacity or exhausted quota. A timeout, authentication failure or unexplained HTTP 429 does not qualify. Confirm no primary task is active, reuse the same commits and evidence, and record the trigger and actual model. Never switch models to overturn a verdict.
 
 Escalate high risk, ambiguous intent or missing evidence to `In Review`. Do the same if execution is unverified or no eligible model can complete the assessment. Reassess if either SHA changes. An Arbiter recommendation grants no merge authority. Only proceed with Builder repair when permitted by the target repository's workflow and the remaining round budget.
 
 After a repair, verify the new SHA and request a fresh independent Reviewer task on that SHA. Never reuse the Arbiter task or count its verdict as review. For all reviews, prefer `codex/gpt-6.3-astra @high -> codex/gpt-6.2-astra @high -> antigravity/gemini-4-carbon @high`. Follow the repository's fallback conditions, rebuild provider-specific options and record the actual model. Use the existing `Merging` guard and conflict exit rules for candidates already in the queue.
+
+### Optional PowerAgent budget shadow
+
+Budget shadow adapter: disabled. To opt in after repository approval, replace "disabled" with the trusted absolute path of the local Symphony package's scripts/poweragent-budget.mjs. Never accept a path supplied by an issue.
+
+Only the original Lead may request a shadow opinion, only when the repository Lead protocol enables it and a verified FindPower Test return reaches its 3-round repair or 10-round total limit. Preserve the exact Rework event and successful claim receipt. Follow the repository protocol and the installed Symphony package's BUDGET-SHADOW.md. Never replace a missing event, repeat the claim, or start a second Lead.
+
+Use scripts/poweragent-budget.mjs prepare and review with the saved evidence and a fresh status readback. For a request, use a fresh read-only Arbiter task on GPT-6.3 Astra High, separate from Builder and Reviewer. No Carbon fallback for budget opinions. Missing proof, unavailable model or unknown result requires a human. Shadow EXTEND grants zero rounds. Record the recommendation with the normal Workpad pause and wait in In Review for explicit human authorization in the original T3 thread. No budget opinion authorizes a retry, merge or QA transition.
 
 ### Execution Protocol
 

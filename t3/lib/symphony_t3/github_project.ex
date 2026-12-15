@@ -369,8 +369,21 @@ defmodule SymphonyT3.GitHubProject do
          :ok <-
            check_regression(config, issue, canonical_from, canonical_to, archive, fn ->
              fetch_single_project_issue(config, token, parsed, field)
-           end) do
-      apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to)
+           end),
+         {:ok, data} <- apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to) do
+      {:ok, bind_rework_claim(data, issue, event)}
+    end
+  end
+
+  defp bind_rework_claim(receipt, issue, event) do
+    if is_binary(event) and same_name?(receipt.from, "Rework") do
+      Map.merge(receipt, %{
+        rework_event_id: event,
+        rework_created_at: issue.status_transition.created_at,
+        project_item_id: issue.project_item_id
+      })
+    else
+      receipt
     end
   end
 
@@ -924,7 +937,7 @@ defmodule SymphonyT3.GitHubProject do
         end
 
       not is_nil(event) ->
-        {:error, :usage, "--from-event applies only to Test -> QA or QA -> Rework", %{}}
+        validate_rework_claim(config, from, to)
 
       Config.qa_enabled?(config) and restricted_qa_move?(move) ->
         {:error, :transition_not_allowed, "QA requires Test and may only return to Rework through the CLI",
@@ -932,6 +945,15 @@ defmodule SymphonyT3.GitHubProject do
 
       true ->
         :ok
+    end
+  end
+
+  defp validate_rework_claim(config, from, to) do
+    if Config.qa_enabled?(config) and same_name?(from, "Rework") and
+         match?({:ok, {:in_progress, _}}, Config.state_role(config, to)) do
+      :ok
+    else
+      {:error, :usage, "--from-event applies only to Test -> QA, QA -> Rework or a Test return claim", %{}}
     end
   end
 
@@ -967,12 +989,12 @@ defmodule SymphonyT3.GitHubProject do
         if same_name?(previous, expected), do: :ok, else: handoff_conflict(issue)
 
       _ ->
-        if same_name?(issue.state, to), do: :ok, else: handoff_conflict(issue)
+        if not same_name?(from, "Rework") and same_name?(issue.state, to), do: :ok, else: handoff_conflict(issue)
     end
   end
 
   defp handoff_conflict(issue) do
-    {:error, :state_conflict, "Missing, invalid or stale QA handoff event", %{ref: issue.ref, current: issue.state}}
+    {:error, :state_conflict, "Missing, invalid or stale status event", %{ref: issue.ref, current: issue.state}}
   end
 
   defp ensure_merging_entry(from_role, from, to_role, to) do

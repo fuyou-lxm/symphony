@@ -157,6 +157,9 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(rendered, "Never switch models to overturn a verdict")
     assert String.contains?(rendered, "Escalate high risk")
     assert String.contains?(rendered, "fresh independent Reviewer")
+    assert String.contains?(rendered, "scripts/poweragent-budget.mjs prepare and review")
+    assert String.contains?(rendered, "Shadow EXTEND grants zero rounds")
+    assert String.contains?(rendered, "No Carbon fallback for budget opinions")
 
     assert String.contains?(
              rendered,

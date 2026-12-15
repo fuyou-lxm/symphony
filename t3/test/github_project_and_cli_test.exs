@@ -2320,6 +2320,30 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert Agent.get(ctx.agent, & &1.mutations) == []
   end
 
+  test "guarded Test return claims reject stale, duplicate and non-Test events", ctx do
+    prefix = qa_workflow(ctx)
+
+    claim =
+      prefix ++
+        ["issue", "status", "Acme/PowerAgent#10", "--from", "Rework", "--to", "In Progress", "--from-event", "return-1"]
+
+    for {from, to, id} <- [
+          {"Test", "Rework", "return-2"},
+          {"QA", "Rework", "return-1"},
+          {"In Review", "Rework", "return-1"},
+          {"Rework", "In Progress", "claim-1"}
+        ] do
+      qa_item(ctx, from, to, id)
+      assert {:error, :state_conflict, _, _} = CLI.evaluate(claim)
+    end
+
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+    qa_item(ctx, "Test", "Rework", "return-1")
+    assert {:ok, %{changed: true, rework_event_id: "return-1", project_item_id: "PVTI_10"}} = CLI.evaluate(claim)
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(claim)
+    assert length(Agent.get(ctx.agent, & &1.mutations)) == 1
+  end
+
   test "QA handoff verifies the source event, its predecessor and the QA writer before mutations", ctx do
     prefix = qa_workflow(ctx)
 
