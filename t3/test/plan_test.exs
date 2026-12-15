@@ -2311,6 +2311,38 @@ defmodule SymphonyT3.PlanTest do
     assert [] = Plan.compute([closed], [], config).actions
   end
 
+  test "Test returns bind the original Lead and claim to one observed Rework event" do
+    config = %{qa_config() | budget_shadow: true}
+    run = merge_owner(1)
+
+    plan = fn id ->
+      item =
+        issue(1, "Rework",
+          assignees: ["dev"],
+          status_transition: %{id: id, previous_status: "Test"},
+          status_updated_at: "2026-12-09T10:00:00Z"
+        )
+
+      Plan.compute([item], [run], config) |> Plan.attach_tool_calls(%{}, config)
+    end
+
+    disabled = qa_config()
+    item = issue(1, "Rework", assignees: ["dev"], status_transition: %{id: "R1", previous_status: "Test"})
+    [legacy] = Plan.compute([item], [run], disabled).actions
+    refute Map.has_key?(legacy, :rework_event_id)
+    first = plan.("PVTISC_test-1")
+    assert [%{thread_id: "lead-1", rework_event_id: "PVTISC_test-1", tool_calls: [call]}] = first.actions
+    assert call.arguments["clientRequestId"] == "resume:Acme/PowerAgent#1:PVTISC_test-1"
+    assert call.arguments["message"] =~ ~s(--from "Rework" --to "In Progress" --from-event "PVTISC_test-1")
+    assert call.arguments["message"] =~ "Shadow Arbiter advice never grants rounds"
+    assert first == plan.("PVTISC_test-1")
+    refute hd(first.actions).client_request_id == hd(plan.("PVTISC_test-2").actions).client_request_id
+
+    for id <- [nil, "", "$(id)", "two\nlines"] do
+      assert [%{action: "report", reason: "invalid_rework_event"}] = plan.(id).actions
+    end
+  end
+
   test "QA rework requires a unique owner and reports assignment drift" do
     item =
       issue(1, "Rework",
@@ -2339,6 +2371,7 @@ defmodule SymphonyT3.PlanTest do
     assert [%{tool_calls: [call]}] = Plan.attach_tool_calls(plan, %{}, config).actions
     assert call.arguments["message"] =~ "QA"
     assert call.arguments["message"] =~ "new PR"
+    refute call.arguments["message"] =~ "--from-event"
 
     assert [%{reason: "resume_unclaimed"}] =
              Plan.compute([item], [%{run | updated_at: ~U[2026-12-09 11:00:00Z]}], config).actions

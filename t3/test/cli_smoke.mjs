@@ -235,6 +235,11 @@ const server = createServer((req, res) => {
         const opt = OPTIONS.find((o) => o.id === variables.optionId);
         for (const entry of issuesState.values()) {
           if (entry.itemId === variables.itemId && opt) {
+            if (entry.status === 'Rework' && opt.name === 'In Progress' && entry.timelineEvents?.[0]?.id === 'return-2') {
+              entry.statusUpdatedAt = '2026-12-09T13:02:00Z';
+              entry.timelineEvents.unshift({id: 'claim-2', project: { id: PROJECT_ID }, createdAt: entry.statusUpdatedAt,
+                previousStatus: 'Rework', status: opt.name});
+            }
             entry.status = opt.name;
           }
         }
@@ -1185,6 +1190,37 @@ Work on {{ issue.identifier }}
   qa.issueState = 'CLOSED';
   assert.equal((await qaActions())[0].action, 'release');
   assert.equal(mutationsCount, beforeMergingWrites + 2);
+
+  // Switch to a witnessed Test failure with a new event on the same Project item.
+  qa.issueState = 'OPEN';
+  qa.status = 'Rework';
+  qa.statusUpdatedAt = '2026-12-09T13:00:00Z';
+  recordEvent('Test', 'return-2');
+  qa.timelineEvents.push({id:'test-2', project:{id:PROJECT_ID}, createdAt:'2026-12-09T12:45:00Z',
+    previousStatus:'Merging',status:'Test'});
+  assert.equal((await qaActions())[0].rework_event_id, undefined);
+  await writeFile(qaPath, qaWorkflow.replace('  states:', '  budget_shadow: true\n  states:'));
+  const [resume] = await qaActions();
+  assert.equal(resume.rework_event_id, 'return-2');
+  assert.match(resume.tool_calls[0].arguments.message, /--from "Rework" --to "In Progress" --from-event "return-2"/);
+  const claimReturn = id => change('Rework', 'In Progress', id);
+  assert.equal((await claimReturn('return-1')).code, 3);
+  assert.equal(mutationsCount, beforeMergingWrites + 2);
+  const receipt = await claimReturn(resume.rework_event_id);
+  assert.equal(receipt.code, 0);
+  assert.equal(receipt.body.data.rework_created_at, '2026-12-09T13:00:00Z');
+  assert.equal(receipt.body.data.claim_event_id, 'claim-2');
+  assert.equal(receipt.body.data.test_started_at, '2026-12-09T12:45:00Z');
+  const observed = await runCli(['--workflow', qaPath, 'issues', 'get', pilot.issue_ref]);
+  const shadow = spawnSync(process.execPath, ['scripts/poweragent-budget.mjs', 'prepare'], {
+    input: JSON.stringify({ claim: receipt.body.data, claimExitCode: receipt.code, claimEventId: 'claim-2',
+      current: observed.body.data, readbackExitCode: observed.code, rounds: { total: null, phase: 0 } }), encoding: 'utf8',
+  });
+  assert.equal(shadow.status, 0);
+  assert.deepEqual(JSON.parse(shadow.stdout), { mode: 'shadow', authorized: false, grantedRounds: 0,
+    recommendation: 'HUMAN', reason: 'budget_uncertain_or_exhausted' });
+  assert.equal((await claimReturn('return-2')).code, 3);
+  assert.equal(mutationsCount, beforeMergingWrites + 3);
 } finally {
   server.close();
   await rm(dir, { recursive: true, force: true });

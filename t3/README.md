@@ -182,6 +182,10 @@ symphony-t3 issue status "$ref" --from QA --to Rework --from-event "$qa_event"
 
 CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈旧、缺失或歧义时停止。已在目标状态的 `changed=false` 只表明无需写入，不能证明本次任务成功流转。读写回读不提供原子比较交换。验收方必须串行提交同一 Issue 的结果，绑定完整 Issue、合并 SHA、实际测试版本、事件 ID、运行 ID 和证据链接。凭据与受信工作流由执行方隔离，CLI 检查无法约束直接修改看板的其他客户端。
 
+#### 返修预算仲裁（只读试运行）
+
+在显式设置 `t3.budget_shadow: true` 的 PowerAgent 工作流中，观察到明确的 `Test -> Rework` 后，`plan` 将这次事件的 ID 放入 `rework_event_id`、唤醒去重键和认领命令的 `--from-event`。原 Lead 使用该命令，重复或过期认领返回 3。只有成功认领且独立回读确认的返修才能进入 [PowerAgent 预算仲裁](BUDGET-SHADOW.md)。该开关独立于 QA，默认关闭。其他来源的返修沿用已有流程。试运行不发放预算，也不会使排队、合并或 QA 提前发生。
+
 #### 真实环境回归证据
 
 沿用 KOMP 的 `docs/testing/evidence-traceability.md` 归档，Verifier 在测试前冻结计划，运行时保存实际部署回读和脱敏业务附件。启用 QA 的 Lead 需同时更新交接指令，禁止用本地报告代填。交接命令检查以下字段。
