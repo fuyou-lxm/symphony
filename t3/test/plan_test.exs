@@ -2244,4 +2244,93 @@ defmodule SymphonyT3.PlanTest do
     assert [%{action: "report", reason: "merging_outcome_pending", issue_ref: "Acme/PowerAgent#1", thread_id: "lead-1"}] =
              reassigned_solo_plan.actions
   end
+
+  defp qa_config do
+    build_config(2, %{
+      "assignees" => ["dev"],
+      "states" => %{
+        "dispatch" => ["Todo"],
+        "in_progress" => ["In Progress"],
+        "resume" => ["Rework"],
+        "merging" => ["Merging"],
+        "hold" => ["In Review", "Test", "QA"],
+        "terminal" => ["Done"]
+      }
+    })
+  end
+
+  test "QA holds the original Lead, preserves merge safety and reports a bypassed handoff" do
+    config = qa_config()
+    item = issue(1, "QA", assignees: ["dev"], status_transition: %{previous_status: "Test"})
+    assert %{actions: [], summary: %{running: 0}} = Plan.compute([item], [merge_owner(1)], config)
+    next = issue(2, "Merging", assignees: ["dev"], status_updated_at: "2026-12-09T10:00:00Z")
+    active = [merge_owner(1, %{status: "running"}), merge_owner(2)]
+    assert [%{phase: "merging", thread_id: "lead-2"}] = Plan.compute([item, next], active, config).actions
+
+    for bad <- [nil, %{previous_status: "Merging"}, %{previous_status: "Todo"}] do
+      plan = Plan.compute([%{item | status_transition: bad}, next], active, config)
+      assert [%{reason: "qa_handoff_unverified"}, %{reason: "merging_hold_activity_pending"}] = plan.actions
+    end
+  end
+
+  test "QA release needs a consistent close, with distinct cancellation handling" do
+    config = qa_config()
+
+    closed = %{
+      issue(1, "Done", issue_state: "CLOSED", status_transition: %{previous_status: "QA"})
+      | state_reason: "COMPLETED"
+    }
+
+    run = [merge_owner(1)]
+    assert [%{action: "release"}] = Plan.compute([closed], run, config).actions
+
+    for bad <- [
+          issue(1, "Done"),
+          %{closed | status_transition: nil},
+          %{closed | status_transition: %{previous_status: "Test"}},
+          %{closed | state: "QA"},
+          %{closed | state_reason: nil},
+          %{closed | state_reason: "NOT_PLANNED"}
+        ] do
+      assert [%{action: "report", reason: "qa_closure_mismatch"}] = Plan.compute([bad], run, config).actions
+    end
+
+    assert [%{action: "release"}] =
+             Plan.compute([%{closed | state: "QA", state_reason: "NOT_PLANNED"}], run, config).actions
+
+    assert [] = Plan.compute([closed], [], config).actions
+  end
+
+  test "QA rework requires a unique owner and reports assignment drift" do
+    item =
+      issue(1, "Rework",
+        assignees: ["dev"],
+        status_updated_at: "2026-12-09T10:00:00Z",
+        status_transition: %{previous_status: "QA"}
+      )
+
+    config = qa_config()
+    run = merge_owner(1)
+    assert [%{reason: "rework_assignee_mismatch"}] = Plan.compute([%{item | assignees: ["qa"]}], [run], config).actions
+
+    assert [%{reason: "ambiguous_rework_owner"}] =
+             Plan.compute([item], [run, %{run | thread_id: "second"}], config).actions
+
+    plan = Plan.compute([item], [run], config)
+
+    assert [
+             %{
+               action: "resume",
+               thread_id: "lead-1",
+               client_request_id: "resume:Acme/PowerAgent#1:2026-12-09T10:00:00Z"
+             }
+           ] = plan.actions
+
+    assert [%{tool_calls: [call]}] = Plan.attach_tool_calls(plan, %{}, config).actions
+    assert call.arguments["message"] =~ "QA"
+    assert call.arguments["message"] =~ "new PR"
+
+    assert [%{reason: "resume_unclaimed"}] =
+             Plan.compute([item], [%{run | updated_at: ~U[2026-12-09 11:00:00Z]}], config).actions
+  end
 end

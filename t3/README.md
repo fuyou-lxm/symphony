@@ -138,16 +138,71 @@ symphony-t3 [--workflow PATH] issue status <owner/repo#number> --from <S> --to <
 
 Merging 消息要求 Lead 保持 Merging，按目标仓库 `WORKFLOW.md` 验证明确的人类授权、精确当前候选和当前 `status_updated_at`，并执行 helper 与 guard。看板状态本身不授予合并权限。启用后，CLI 仅允许从 Merging 角色转入 `Test`（或幂等保持 `Test -> Test`），拒绝 `In Review -> Test` 及 create、enroll 直接写入 `Test`，状态名忽略大小写和首尾空白；从 Merging 迁出通过 CLI 仅允许进入 `Test` 或退回 `In Review`（拒绝 `Merging -> Rework / Todo / In Progress`，避免自写 `Rework` 触发 `resume_unclaimed` 死锁）。CLI 不验证远端合并事实，Lead 仍须先完成合并核验。未启用时保留原流转行为。启用后，CLI 从 `In Review` 仅允许回到 in_progress 角色或保持原状态；`Todo`、`Rework` 等其他出口留给人类看板，既有 `Merging`、`Test`、`Done` 门禁继续适用。Merging 内禁止新增未经批准的功能改动或自行批准；仅允许按目标仓库合约在无冲突且门禁复验通过时同步目标基线，冲突或门禁失败时退回 `In Review`。只有授权且符合门禁时使用 `power-land`，结果未知时只核对、不重试。确认合并后进入 `Test`，人工反馈按合约走看板 `Rework`，不会进入 `Done`。
 
-PowerAgent 模板统一使用 `Backlog / Todo / In Progress / In Review / Merging / Test / Rework / Done`。`In Review` 是统一人工决策暂停态，覆盖 PR 就绪、设计、权限、依赖阻塞及阶段或整单轮次上限；`BLOCKED` 仍是结论及原因，不再是看板状态。人类在原 T3 线程回复时，由原 Lead 使用带 `--from "In Review"` 的命令认领 `In Progress`，调度器不重复唤醒。人类看板 `Rework` 继续唤醒原 Lead。只有明确批准精确当前 PR 的 Project `In Review -> Merging` 才能进入合并门禁，KOMP 无候选时拒绝合并。未知已发送合并结果继续留在 `Merging` 核对，不重试。
+PowerAgent 基础模板使用 `Backlog / Todo / In Progress / In Review / Merging / Test / Rework / Done`。`In Review` 是统一人工决策暂停态，覆盖 PR 就绪、设计、权限、依赖阻塞及阶段或整单轮次上限；`BLOCKED` 仍是结论及原因，不再是看板状态。人类在原 T3 线程回复时，由原 Lead 使用带 `--from "In Review"` 的命令认领 `In Progress`，调度器不重复唤醒。人类看板 `Rework` 继续唤醒原 Lead。只有明确批准精确当前 PR 的 Project `In Review -> Merging` 才能进入合并门禁，KOMP 无候选时拒绝合并。未知已发送合并结果继续留在 `Merging` 核对，不重试。
 
 模板轮次与 KOMP `TEAM.md`、Lead skill 对齐。首次交付（`Todo -> In Review`）最多 4 轮，`origin/master` 合并冲突同步独立 2 轮，合入后每次回归退回（`Test -> Rework`）独立 3 轮，整单累计硬上限 10 轮，拆子单元不重置。提供方容量不足、额度耗尽或冷工作树缺前置依赖，且未留下业务代码改动时不扣业务轮；连续 2 次基建中断无业务进展即暂停。具体计轮、自主推进与人工拍板边界以目标仓库当前规则为准。验证通过且审查返回 `0 P1` 时立即在已验 SHA 用 `power-deliver` 交待审 PR，不为 `P2/P3` 追加轮次。因审查返修 2 次后验证已绿但仍有争议性 `P1`，先推送标题、正文和 Workpad 标注 `[REVIEW-DISPUTE]` 及双方证据的待审 PR，再在 `In Review` 等人类裁决；争议解决前不准备合并候选、不写 `t3-merging:v1` marker。
 
 本工具仍为纯计划器，没有额外队列、服务或数据库。每次计划需要完整、当前的全部线程及看板快照，并由单一编排器执行。同一旧快照会产生同一请求标识，执行层必须保留 T3 的请求幂等语义。快照检查不能代替跨机事务锁，不能阻止绕过编排器的手工合并，也不能独立证明人类授权或远端合并结果。模板中的 Merging 配置默认注释，启用时必须同步目标仓库合约。
 
+### 可选的独立 QA 验收
+
+PowerAgent 启用 `Merging` 后，可将 `QA` 加入 `hold`，把研发回归和独立验收分开。以下是工作流片段。保留原有仓库、Project、人员和 worker 配置。上线前先在看板添加 `QA`，为研发回归指定唯一写入方，确认验收任务能消费对应版本，再同步各机器的配置并运行 `doctor`。存量 `Test` 逐单核对，无合并事件或无回归证据时不自动迁移。
+
+```yaml
+t3:
+  # 仅在验收任务需要通过 CLI 打回时填写真实的独立 GitHub 登录名
+  # qa_rework_login: your-qa-bot
+  states:
+    dispatch: [Todo]
+    in_progress: [In Progress]
+    resume: [Rework]
+    merging: [Merging]
+    hold: [In Review, Test, QA]
+    terminal: [Done]
+```
+
+| 阶段 | 唯一写入方与要求 |
+| --- | --- |
+| `Merging → Test` | 原 Lead 核验实际合并提交，登记回归范围和版本。 |
+| `Test → QA` | 本轮指定的研发回归执行方确认必测项全部通过，保留研发负责人。已有受控 `Test → Rework` 路径继续有效。 |
+| `QA → Rework` | QA 任务确认失败归因于当前交付，记录脱敏证据。CLI 使用当前令牌查询 GitHub `viewer.login`，未配置或身份不符时拒绝。 |
+| `QA → Done` | 外部验收系统核对本轮全部证据，按完成关闭并回读 Issue 和看板。普通 CLI 禁止写入 Done，也不会关单。 |
+| `BLOCKED`、`NOT_RUN` 或无法归因 | 保持当前阶段，只记录原因。 |
+
+开始测试时用 `issues get <ref>` 读取并保存 `data.status_transition.id`。此 ID 必须来自当次测试开始前的快照。研发回归保存进入 Test 的事件，独立验收保存进入 QA 的新事件。任务结束后不得用新读出的事件 ID 替换旧值重试。
+
+```bash
+# 研发回归通过
+symphony-t3 issue status "$ref" --from Test --to QA --from-event "$test_event"
+# 独立验收发现本次交付的缺陷
+symphony-t3 issue status "$ref" --from QA --to Rework --from-event "$qa_event"
+```
+
+CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈旧、缺失或歧义时停止。已在目标状态的 `changed=false` 只表明无需写入，不能证明本次任务成功流转。读写回读不提供原子比较交换。验收方必须串行提交同一 Issue 的结果，绑定完整 Issue、合并 SHA、实际测试版本、事件 ID、运行 ID 和证据链接。凭据与受信工作流由执行方隔离，CLI 检查无法约束直接修改看板的其他客户端。
+
+`plan` 只读取状态和事件，不执行验收。QA 空闲时释放开发槽位，保留原会话。正常归档要求同时读到 `Done`、`CLOSED`、`COMPLETED` 和最近的 `QA → Done` 事件。非终态的 `NOT_PLANNED` / `DUPLICATE` 关闭按取消归档。异常时按下表对账。
+
+| 报告 | 处理 |
+| --- | --- |
+| `qa_handoff_unverified` | 未确认最近一步来自 Test，核对来源。运行中或报错的原会话继续保护合并通道。 |
+| `qa_closure_mismatch` | 关单、关闭原因、看板或事件不一致，保留会话，核对验收结果后补齐缺失动作。 |
+| `rework_assignee_mismatch` | 研发负责人已超出扫描范围，核对原负责人。 |
+| `ambiguous_rework_owner` | 有多个托管会话，核对唯一原 Lead 后再唤醒。 |
+
+### 只读合并预检
+
+```bash
+symphony-t3 merge preflight "$repo" "$source_sha" "$target_sha"
+```
+
+传工作树根目录及本地已有的两个完整小写 SHA-1 提交号。命令无需工作流或 GitHub 凭据，在临时裸库运行 `git merge-tree --write-tree`，仅读取目标仓库的对象，不切分支、不拉取、不执行项目自定义合并驱动。返回 `source_sha`、`target_sha`、唯一 `merge_base`、`conflict_paths` 和 `status`。两种已知结果均退出 0，调用方必须区分 `clean` 和 `conflict`。非零退出表示无法得出结论。
+
+`clean` 只表示 Git 能完成三方合并，仍需语义审查、验证和权威合并守卫。两种结果均为 `merge_authorized: false`。任一 SHA 变化后必须重新预检。本命令不调用模型、不改码、不更新状态，不开放 `Merging → Rework`。
+
 ### `issue create` 与 `issue enroll`
 
-- **`issue create`**：建单前先校验 `--status` 是否允许通过 CLI 写入（拒绝 `Merging`、终态 `Done` 及启用 Merging 时的 `Test`）、是否存在于看板 `Status` 选项、仓库标签与指派人是否全部有效，校验失败直接中止，不留下孤儿 Issue。校验通过后依次完成创建 Issue、加入 Project V2、设置 `Status` 与读回核验，并在返回 JSON 中附带 `short_title`（如 `K-226 · ...`）。如果建单成功但入板或写状态失败，错误 `details.created_issue` 会带出已建 Issue 的 `ref`、`number` 与 `url`，便于用 `issue enroll` 幂等恢复而不重复建单。
-- **`issue enroll`**：将已有的 `OPEN` 状态 Issue 加入 Project V2 并设置指定 `Status`（已关单返回 `issue_closed` 退出码 `5`；禁止写入 `Merging`、终态 `Done` 及启用 Merging 时的 `Test`）。如果该 Issue 已在看板且处于目标状态，跳过写操作，避免无谓刷新 `status_updated_at`。启用 Merging 后，任何已入板且已有非空状态的 Issue 均不允许通过 enroll 跨状态改写（仅允许为空状态的半入板条目补写初始状态）；状态流转须使用带 `--from` 的 `issue status`。
+- **`issue create`**：建单前先校验 `--status` 是否允许通过 CLI 写入（拒绝 `Merging`、终态 `Done` 及启用 Merging 时的 `Test`、`QA`）、是否存在于看板 `Status` 选项、仓库标签与指派人是否全部有效，校验失败直接中止，不留下孤儿 Issue。校验通过后依次完成创建 Issue、加入 Project V2、设置 `Status` 与读回核验，并在返回 JSON 中附带 `short_title`（如 `K-226 · ...`）。如果建单成功但入板或写状态失败，错误 `details.created_issue` 会带出已建 Issue 的 `ref`、`number` 与 `url`，便于用 `issue enroll` 幂等恢复而不重复建单。
+- **`issue enroll`**：将已有的 `OPEN` 状态 Issue 加入 Project V2 并设置指定 `Status`（已关单返回 `issue_closed` 退出码 `5`；禁止写入 `Merging`、终态 `Done` 及启用 Merging 时的 `Test`、`QA`）。如果该 Issue 已在看板且处于目标状态，跳过写操作，避免无谓刷新 `status_updated_at`。启用 Merging 后，任何已入板且已有非空状态的 Issue 均不允许通过 enroll 跨状态改写（仅允许为空状态的半入板条目补写初始状态）；状态流转须使用带 `--from` 的 `issue status`。
 
 ### `plan --threads <path|->`
 
@@ -175,7 +230,7 @@ PowerAgent 模板统一使用 `Backlog / Todo / In Progress / In Review / Mergin
 | 退出码 | 错误码 |
 | --- | --- |
 | `0` | `ok` |
-| `1` | `tracker_error`、`readback_mismatch`、`internal` |
+| `1` | `tracker_error`、`readback_mismatch`、`preflight_error`、`internal` |
 | `2` | `usage`、`invalid_config`、`invalid_threads` |
 | `3` | `state_conflict` |
 | `4` | `not_found` |
