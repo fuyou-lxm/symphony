@@ -43,6 +43,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     defp handle_query(query, vars, state) do
       cond do
+        String.contains?(query, "T3QAViewer") -> {200, %{"data" => %{"viewer" => %{"login" => "qa-bot"}}}}
         String.contains?(query, "T3ProjectFields") -> handle_project_fields(vars, state)
         String.contains?(query, "T3ProjectItems") -> handle_project_items(vars, state)
         String.contains?(query, "T3GetIssue") -> handle_get_issue(vars, state)
@@ -357,6 +358,12 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
         Map.has_key?(state.extra_repo_issues, number) ->
           {issue_node, items} = Map.fetch!(state.extra_repo_issues, number)
           respond_get_issue_pages(vars["after"], issue_node, items, state.bad_issue_items_cursor)
+
+        state.mode == :new_test_cycle and
+            Enum.count(state.queries, fn {q, _} -> String.contains?(q, "T3GetIssue") end) > 2 ->
+          [item] = state.items
+          item = update_in(item, ["content", "timelineItems", "nodes"], fn [event] -> [%{event | "id" => "E2"}] end)
+          respond_from_stored_items(vars["after"], vars["statusFieldName"], number, %{state | items: [item]})
 
         true ->
           respond_from_stored_items(vars["after"], vars["statusFieldName"], number, state)
@@ -2239,5 +2246,311 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert CLI.exit_code(:transition_not_allowed) == 5
     assert CLI.exit_code(:issue_closed) == 5
     assert CLI.exit_code(:ambiguous_binding) == 6
+  end
+
+  defp qa_workflow(ctx, login \\ nil) do
+    text =
+      workflow_markdown(ctx.endpoint)
+      |> String.replace("hold: [In Review, Test]", "merging: [Merging]\n    hold: [In Review, Test, QA]")
+      |> String.replace("  states:", "  qa_rework_login: #{login}\n  states:")
+
+    File.write!(ctx.workflow_path, text)
+
+    fields =
+      update_in(
+        hd(default_fields()),
+        ["options"],
+        &(&1 ++ [%{"id" => "opt-qa", "name" => "QA"}, %{"id" => "opt-merging", "name" => "Merging"}])
+      )
+
+    Agent.update(ctx.agent, &%{&1 | fields: [fields]})
+    ["--workflow", ctx.workflow_path]
+  end
+
+  defp qa_item(ctx, from, to, id) do
+    event = %{
+      "project" => %{"id" => "PVT_1"},
+      "id" => id,
+      "createdAt" => "2026-12-09T03:00:01Z",
+      "previousStatus" => from,
+      "status" => to
+    }
+
+    item = project_item("PVTI_10", 10, to, extra: %{"timelineItems" => %{"nodes" => [event]}})
+    Agent.update(ctx.agent, &%{&1 | items: [item]})
+  end
+
+  test "QA cannot be created, enrolled, skipped or used to bypass rework", ctx do
+    prefix = qa_workflow(ctx)
+    ref = "Acme/PowerAgent#10"
+
+    for target <- ["QA", " qa ", "Qa"] do
+      for args <- [
+            ["issue", "create", "--title", "blocked", "--body", "body", "--status", target],
+            ["issue", "enroll", ref, "--status", target]
+          ] do
+        assert {:error, :transition_not_allowed, _, _} = CLI.evaluate(prefix ++ args)
+      end
+    end
+
+    for {from, to} <- [
+          {"In Progress", "QA"},
+          {"Merging", "QA"},
+          {"Todo", "QA"},
+          {"In Review", "QA"},
+          {"QA", "In Progress"},
+          {"QA", "Done"},
+          {"QA", "Test"},
+          {"QA", "Todo"},
+          {"Test", "Todo"},
+          {"Test", "Done"},
+          {"Test", "QA"},
+          {"QA", "Rework"}
+        ] do
+      assert {:error, :transition_not_allowed, _, _} =
+               CLI.evaluate(prefix ++ ["issue", "status", ref, "--from", from, "--to", to])
+    end
+
+    assert Agent.get(ctx.agent, & &1.queries) == []
+    qa_item(ctx, "Test", "QA", "E2")
+
+    assert {:error, :transition_not_allowed, _, _} =
+             CLI.evaluate(prefix ++ ["issue", "enroll", ref, "--status", "Todo"])
+
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "QA handoff verifies the source event, its predecessor and the QA writer before mutations", ctx do
+    prefix = qa_workflow(ctx)
+
+    status = fn from, to, event ->
+      CLI.evaluate(
+        prefix ++ ["issue", "status", "Acme/PowerAgent#10", "--from", from, "--to", to, "--from-event", event]
+      )
+    end
+
+    assert {:error, :usage, _, _} = status.("Test", "QA", " ")
+
+    assert {:error, :usage, _, _} =
+             CLI.evaluate(
+               prefix ++
+                 [
+                   "issue",
+                   "status",
+                   "Acme/PowerAgent#10",
+                   "--from",
+                   "Test",
+                   "--to",
+                   "QA",
+                   "--from-event",
+                   "E1",
+                   "--from-event",
+                   "E2"
+                 ]
+             )
+
+    assert {:error, :usage, _, _} = status.("Todo", "In Progress", "E0")
+    qa_item(ctx, "Todo", "Test", "E1")
+    assert {:error, :state_conflict, _, _} = status.("Test", "QA", "E1")
+    qa_item(ctx, "Merging", "Test", "E1")
+    assert {:error, :state_conflict, _, _} = status.("Test", "QA", "old")
+    assert {:error, :transition_not_allowed, _, _} = status.(" test ", "qa", "E1")
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+    issue = prefix ++ ["issue", "status", "Acme/PowerAgent#10"]
+    handoff = issue ++ ["--from", " test ", "--to", "qa", "--from-event", "E1", "--regression-archive", ctx.dir]
+    assert {:error, :usage, _, _} = CLI.evaluate(handoff ++ ["--regression-archive", ctx.dir])
+
+    assert {:error, :usage, _, _} =
+             CLI.evaluate(issue ++ ["--from", "Test", "--to", "Rework", "--regression-archive", ctx.dir])
+
+    assert {:error, :transition_not_allowed, _, _} = CLI.evaluate(handoff)
+    regression_archive(ctx.dir, runtime: %{"environment" => "local"})
+    assert {:error, :transition_not_allowed, _, _} = CLI.evaluate(handoff)
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+    regression_archive(ctx.dir)
+    Agent.update(ctx.agent, &%{&1 | queries: [], mode: :new_test_cycle})
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(handoff)
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+    Agent.update(ctx.agent, &%{&1 | mode: :normal})
+    assert {:ok, %{changed: true, to: "QA"}} = CLI.evaluate(handoff)
+    qa_item(ctx, "Test", "QA", "E2")
+    assert {:ok, %{changed: false}} = status.("Test", "QA", "E1")
+    assert {:error, :transition_not_allowed, _, _} = status.("QA", "Rework", "E2")
+    qa_workflow(ctx, "other")
+    assert {:error, :transition_not_allowed, _, _} = status.("QA", "Rework", "E2")
+
+    assert {:ok, %{changed: false}} =
+             CLI.evaluate(prefix ++ ["issue", "status", "Acme/PowerAgent#10", "--from", "QA", "--to", "QA"])
+
+    qa_workflow(ctx, "QA-bot")
+    Agent.update(ctx.agent, &%{&1 | mode: :transport_gql_error})
+    assert {:error, :tracker_error, _, _} = status.("QA", "Rework", "E2")
+    Agent.update(ctx.agent, &%{&1 | mode: :normal})
+    assert {:error, :state_conflict, _, _} = status.("QA", "Rework", "E1")
+    assert length(Agent.get(ctx.agent, & &1.mutations)) == 1
+    assert {:ok, %{changed: true, to: "Rework"}} = status.("QA", "Rework", "E2")
+    assert length(Agent.get(ctx.agent, & &1.mutations)) == 2
+  end
+
+  defp regression_archive(dir, opts \\ []) do
+    sha = String.duplicate("a", 40)
+    definition = %{"id" => "send", "level" => "business", "required" => true}
+    optional = %{"id" => "extra", "level" => "unit", "required" => false}
+    result = %{"id" => "send", "level" => "business", "status" => "passed", "artifacts" => ["observations/send.txt"]}
+    skipped = %{"id" => "extra", "level" => "unit", "status" => "not_run"}
+
+    plan = %{
+      "schemaVersion" => 1,
+      "issueRef" => "Acme/PowerAgent#10",
+      "testEventId" => "E1",
+      "mergedSha" => sha,
+      "instanceId" => "stage-a",
+      "cases" => [definition, optional]
+    }
+
+    runtime = %{
+      "environment" => "real",
+      "testEventId" => "E1",
+      "outcome" => "PASS",
+      "instanceId" => "stage-a",
+      "deployedSha" => sha,
+      "runId" => "R1",
+      "startedAt" => "2026-12-09T03:00:02Z",
+      "finishedAt" => "2026-12-09T03:00:04Z"
+    }
+
+    File.mkdir_p!(Path.join(dir, "observations"))
+
+    files = [
+      {"frozen.json", Map.merge(plan, opts[:plan] || %{})},
+      {"runtime.json", Map.merge(runtime, opts[:runtime] || %{})},
+      {"observations/send.txt", "fixture business observation"}
+    ]
+
+    artifacts =
+      Enum.map(files, fn {path, value} ->
+        bytes = Jason.encode!(value)
+        File.write!(Path.join(dir, path), bytes)
+
+        %{
+          "path" => path,
+          "bytes" => byte_size(bytes),
+          "sha256" => Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+        }
+      end)
+
+    manifest = %{
+      "schemaVersion" => 1,
+      "id" => "R1",
+      "candidate" => %{"commit" => sha, "dirty" => false},
+      "artifacts" => artifacts,
+      "plan" => %{"artifact" => "frozen.json", "sha256" => hd(artifacts)["sha256"]},
+      "results" => [Map.merge(result, opts[:result] || %{}), skipped]
+    }
+
+    File.write!(Path.join(dir, "manifest.json"), Jason.encode!(Map.merge(manifest, opts[:manifest] || %{})))
+  end
+
+  test "only current, complete real-environment regression evidence can move Test to QA", ctx do
+    prefix = qa_workflow(ctx)
+    qa_item(ctx, "Merging", "Test", "E1")
+
+    args =
+      prefix ++
+        [
+          "issue",
+          "status",
+          "Acme/PowerAgent#10",
+          "--from",
+          "Test",
+          "--to",
+          "QA",
+          "--from-event",
+          "E1",
+          "--regression-archive",
+          ctx.dir
+        ]
+
+    reject = fn -> assert {:error, :transition_not_allowed, _, _} = CLI.evaluate(args) end
+
+    for overrides <- [
+          [plan: %{"testEventId" => "stale"}],
+          [plan: %{"issueRef" => "Other/Repo#10"}],
+          [plan: %{"mergedSha" => String.duplicate("b", 40)}],
+          [plan: %{"cases" => nil}],
+          [plan: %{"cases" => [%{}]}],
+          [plan: %{"cases" => [%{"id" => "send", "level" => "unit", "required" => true}]}],
+          [runtime: %{"environment" => "fixture"}],
+          [runtime: %{"testEventId" => "stale"}],
+          [runtime: %{"outcome" => "NOT_RUN"}],
+          [runtime: %{"instanceId" => "other"}],
+          [runtime: %{"deployedSha" => String.duplicate("c", 40)}],
+          [runtime: %{"runId" => "wrong"}],
+          [runtime: %{"startedAt" => "2026-12-09T03:00:00Z"}],
+          [runtime: %{"finishedAt" => nil}],
+          [runtime: %{"finishedAt" => "2026-12-09T03:00:01Z"}],
+          [result: %{"status" => "failed"}],
+          [result: %{"status" => "not_run"}],
+          [result: %{"status" => "blocked"}],
+          [result: %{"id" => "extra"}],
+          [result: %{"artifacts" => ["frozen.json"]}],
+          [result: %{"artifacts" => ["missing"]}],
+          [manifest: %{"artifacts" => nil}],
+          [manifest: %{"results" => []}],
+          [manifest: %{"artifacts" => [%{"path" => "../escape", "bytes" => 1, "sha256" => "x"}]}]
+        ] do
+      regression_archive(ctx.dir, overrides)
+      reject.()
+    end
+
+    regression_archive(ctx.dir)
+    File.write!(Path.join(ctx.dir, "observations/send.txt"), "tampered")
+    reject.()
+    regression_archive(ctx.dir)
+    File.rm!(Path.join(ctx.dir, "runtime.json"))
+    File.ln_s!("frozen.json", Path.join(ctx.dir, "runtime.json"))
+    reject.()
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "plan reads QA closure events only for matching unarchived managed issues", ctx do
+    prefix = qa_workflow(ctx)
+    qa_item(ctx, "QA", "Done", "E3")
+
+    Agent.update(ctx.agent, fn state ->
+      [done] = state.items
+      done = update_in(done, ["content"], &Map.merge(&1, %{"state" => "CLOSED", "stateReason" => "COMPLETED"}))
+      %{state | items: [done, project_item("PVTI_11", 11, "Done", issue_state: "CLOSED")]}
+    end)
+
+    path = Path.join(ctx.dir, "threads.json")
+
+    File.write!(
+      path,
+      Jason.encode!([
+        %{
+          "threadId" => "run",
+          "managed" => true,
+          "status" => "idle",
+          "issues" => [
+            %{
+              "tracker" => "github",
+              "host" => "github.com",
+              "scope" => "Acme/PowerAgent",
+              "key" => "10",
+              "url" => "https://github.com/Acme/PowerAgent/issues/10"
+            }
+          ]
+        }
+      ])
+    )
+
+    assert {:ok, %{actions: [%{action: "release", thread_id: "run"}]}} =
+             CLI.evaluate(prefix ++ ["plan", "--threads", path])
+
+    assert [%{"ids" => ["I_10"]}] =
+             for({query, vars} <- Agent.get(ctx.agent, & &1.queries), query =~ "T3IssueStatusTimelines", do: vars)
+
+    assert Agent.get(ctx.agent, & &1.mutations) == []
   end
 end

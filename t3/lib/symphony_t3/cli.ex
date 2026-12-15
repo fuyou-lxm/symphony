@@ -6,6 +6,7 @@ defmodule SymphonyT3.CLI do
   alias SymphonyT3.Config
   alias SymphonyT3.Core
   alias SymphonyT3.GitHubProject
+  alias SymphonyT3.MergePreflight
   alias SymphonyT3.Plan
 
   @default_workflow "WORKFLOW.md"
@@ -40,7 +41,7 @@ defmodule SymphonyT3.CLI do
   end
 
   @spec exit_code(atom()) :: pos_integer()
-  def exit_code(code) when code in [:tracker_error, :readback_mismatch, :internal], do: 1
+  def exit_code(code) when code in [:tracker_error, :readback_mismatch, :internal, :preflight_error], do: 1
   def exit_code(code) when code in [:usage, :invalid_config, :invalid_threads], do: 2
   def exit_code(:state_conflict), do: 3
   def exit_code(:not_found), do: 4
@@ -109,6 +110,8 @@ defmodule SymphonyT3.CLI do
     {:error, :usage, "Missing command; run symphony-t3 --help for usage", %{}}
   end
 
+  defp parse_command(["merge", "preflight", repo, source, target]), do: {:ok, {:preflight, repo, source, target}}
+
   defp parse_command(["doctor"]), do: {:ok, :doctor}
 
   defp parse_command(["issues", "list" | flag_args]) do
@@ -144,8 +147,8 @@ defmodule SymphonyT3.CLI do
   end
 
   defp parse_command(["issue", "status", ref | flag_args]) do
-    with {:ok, {from, to}} <- parse_status_flags(flag_args) do
-      {:ok, {:issue_status, ref, from, to}}
+    with {:ok, {from, to, event, archive}} <- parse_status_flags(flag_args) do
+      {:ok, {:issue_status, ref, from, to, event, archive}}
     end
   end
 
@@ -160,15 +163,20 @@ defmodule SymphonyT3.CLI do
        default_workflow: @default_workflow,
        commands: [
          "doctor",
+         "merge preflight <repo> <source-sha> <target-sha>",
          "issues list [--status S1,S2] [--open | --all]",
          "issues get <ref>",
          "plan --threads <path|->",
          "prompt <ref> [--attempt N]",
          "issue create --title <title> (--body <text> | --body-file <path|->) --status <state> [--label <name>] [--assignee <login>]",
          "issue enroll <ref> --status <state>",
-         "issue status <ref> --from <state> --to <state>"
+         "issue status <ref> --from <state> --to <state> [--from-event <id>] [--regression-archive <dir>]"
        ]
      }}
+  end
+
+  defp dispatch_command(_workflow_path, {:preflight, repo, source, target}) do
+    MergePreflight.check(repo, source, target)
   end
 
   defp dispatch_command(workflow_path, command) do
@@ -202,7 +210,14 @@ defmodule SymphonyT3.CLI do
     with {:ok, raw_threads} <- read_threads_json(threads_path),
          {:ok, %{threads: threads, unavailable_workers: unavailable_workers}} <-
            Plan.parse_snapshot(raw_threads, config),
-         {:ok, issues} <- GitHubProject.list_issues(config, open_only: false),
+         managed_refs =
+           for(
+             thread <- threads,
+             thread.managed and thread.status != "archived",
+             into: MapSet.new(),
+             do: thread.issue_ref
+           ),
+         {:ok, issues} <- GitHubProject.list_issues(config, open_only: false, managed_refs: managed_refs),
          plan = Plan.compute(issues, threads, config, unavailable_workers: unavailable_workers),
          {:ok, rendered_prompts} <- render_dispatch_prompts(plan.actions, issues) do
       {:ok, Plan.attach_tool_calls(plan, rendered_prompts, config, workflow_path: workflow_path)}
@@ -229,8 +244,8 @@ defmodule SymphonyT3.CLI do
     end
   end
 
-  defp execute_command({:issue_status, ref, from, to}, config, _workflow_path) do
-    GitHubProject.set_status(config, ref, from, to)
+  defp execute_command({:issue_status, ref, from, to, event, archive}, config, _workflow_path) do
+    GitHubProject.set_status(config, ref, from, to, event, archive)
   end
 
   defp render_dispatch_prompts(actions, issues) do
@@ -484,24 +499,29 @@ defmodule SymphonyT3.CLI do
   end
 
   defp parse_status_flags(args) do
-    case OptionParser.parse(args, strict: [from: :keep, to: :keep]) do
-      {opts, [], []} ->
-        extract_from_and_to(Keyword.get_values(opts, :from), Keyword.get_values(opts, :to))
+    flags = [from: :keep, to: :keep, from_event: :keep, regression_archive: :keep]
 
+    with {opts, [], []} <- OptionParser.parse(args, strict: flags),
+         [raw_from] <- Keyword.get_values(opts, :from),
+         [raw_to] <- Keyword.get_values(opts, :to),
+         {:ok, from} <- validate_non_empty_flag(raw_from, "--from"),
+         {:ok, to} <- validate_non_empty_flag(raw_to, "--to"),
+         {:ok, event} <- optional_flag(opts, :from_event),
+         {:ok, archive} <- optional_flag(opts, :regression_archive) do
+      {:ok, {from, to, event, archive}}
+    else
       _ ->
-        {:error, :usage, "Usage: issue status <ref> --from <state> --to <state>", %{}}
+        {:error, :usage,
+         "Usage: issue status <ref> --from <state> --to <state> [--from-event <id>] [--regression-archive <dir>]", %{}}
     end
   end
 
-  defp extract_from_and_to([raw_from], [raw_to]) do
-    with {:ok, from} <- validate_non_empty_flag(raw_from, "--from"),
-         {:ok, to} <- validate_non_empty_flag(raw_to, "--to") do
-      {:ok, {from, to}}
+  defp optional_flag(opts, key) do
+    case Keyword.get_values(opts, key) do
+      [] -> {:ok, nil}
+      [value] -> validate_non_empty_flag(value, Atom.to_string(key))
+      _ -> :error
     end
-  end
-
-  defp extract_from_and_to(_, _) do
-    {:error, :usage, "Usage: issue status <ref> --from <state> --to <state>", %{}}
   end
 
   defp validate_non_empty_flag(value, flag_name) do

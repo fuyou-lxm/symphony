@@ -808,7 +808,7 @@ defmodule SymphonyT3.Plan do
   end
 
   defp release_actions_for_issue(issue, threads_by_ref, config, unavailable_set) do
-    if closed_or_terminal?(issue, config) do
+    if closed_or_terminal?(issue, config) and not closure_mismatch?(issue, config) do
       reason = if issue.issue_state != "OPEN", do: "issue_closed", else: "terminal_state"
 
       threads_by_ref
@@ -828,6 +828,25 @@ defmodule SymphonyT3.Plan do
     end
   end
 
+  defp closure_mismatch?(issue, config) do
+    Config.qa_enabled?(config) and not verified_closure?(issue, config)
+  end
+
+  defp verified_closure?(%{issue_state: "CLOSED", state_reason: "COMPLETED"} = issue, config) do
+    named_state?(issue.state, "done") and previous_state?(issue, "qa") and role_for(issue, config) == :terminal
+  end
+
+  defp verified_closure?(%{issue_state: "CLOSED", state_reason: reason} = issue, config)
+       when reason in ["NOT_PLANNED", "DUPLICATE"] do
+    role_for(issue, config) != :terminal
+  end
+
+  defp verified_closure?(_, _), do: false
+
+  defp previous_state?(issue, name), do: named_state?(get_in(issue, [:status_transition, :previous_status]), name)
+  defp named_state?(state, name) when is_binary(state), do: String.downcase(String.trim(state)) == name
+  defp named_state?(_, _), do: false
+
   defp build_conflict_reports(conflicted_threads) do
     Enum.map(conflicted_threads, fn thread ->
       %{
@@ -844,11 +863,12 @@ defmodule SymphonyT3.Plan do
 
     issue_reports =
       Enum.flat_map(sorted_issues, fn issue ->
-        if closed_or_terminal?(issue, config) do
-          []
-        else
-          attached = Map.get(threads_by_ref, issue.ref, [])
-          report_for_open_issue(issue, attached, config)
+        attached = Map.get(threads_by_ref, issue.ref, [])
+
+        cond do
+          not closed_or_terminal?(issue, config) -> report_for_open_issue(issue, attached, config)
+          attached != [] and closure_mismatch?(issue, config) -> [issue_report(issue, "qa_closure_mismatch")]
+          true -> []
         end
       end)
 
@@ -883,18 +903,33 @@ defmodule SymphonyT3.Plan do
     error_reports ++ role_specific_reports(issue, attached, config)
   end
 
+  defp issue_report(issue, reason), do: %{action: "report", issue_ref: issue.ref, thread_id: nil, reason: reason}
+
   defp role_specific_reports(issue, attached, config) do
-    if issue_matches_assignees?(issue, config) do
-      matching_role_reports(issue, attached, config)
-    else
-      []
+    managed_qa = Config.qa_enabled?(config) and attached != []
+
+    cond do
+      managed_qa and unverified_qa?(issue) ->
+        [issue_report(issue, "qa_handoff_unverified")]
+
+      issue_matches_assignees?(issue, config) ->
+        matching_role_reports(issue, attached, config)
+
+      managed_qa and role_for(issue, config) == :resume ->
+        [issue_report(issue, "rework_assignee_mismatch")]
+
+      true ->
+        []
     end
   end
 
   defp matching_role_reports(issue, attached, config) do
     case classify_resume_issue(issue, attached, config) do
+      :ambiguous_owner ->
+        [issue_report(issue, "ambiguous_rework_owner")]
+
       :missing_thread ->
-        [%{action: "report", issue_ref: issue.ref, thread_id: nil, reason: "missing_thread_for_resume"}]
+        [issue_report(issue, "missing_thread_for_resume")]
 
       {:unclaimed, thread} ->
         [%{action: "report", issue_ref: issue.ref, thread_id: thread.thread_id, reason: "resume_unclaimed"}]
@@ -980,8 +1015,8 @@ defmodule SymphonyT3.Plan do
   defp unsettled_hold_owner(issue, threads_by_ref, config) do
     if issue.issue_state == "OPEN" and
          role_for(issue, config) not in [:merging, :terminal] and
-         not post_merge_test_state?(issue.state) and
-         withdrawn_or_unknown?(issue, config) do
+         not named_state?(issue.state, "test") and
+         requires_merge_hold?(issue, config) do
       threads = Map.get(threads_by_ref, issue.ref, [])
 
       case Enum.find(threads, &(&1.status in ["running", "error"])) do
@@ -991,10 +1026,11 @@ defmodule SymphonyT3.Plan do
     end
   end
 
-  defp post_merge_test_state?(state) when is_binary(state),
-    do: String.downcase(String.trim(state)) == "test"
+  defp unverified_qa?(issue), do: named_state?(issue.state, "qa") and not previous_state?(issue, "test")
 
-  defp post_merge_test_state?(_), do: false
+  defp requires_merge_hold?(issue, config) do
+    (Config.qa_enabled?(config) and unverified_qa?(issue)) or withdrawn_or_unknown?(issue, config)
+  end
 
   defp withdrawn_or_unknown?(issue, config) do
     case Map.get(issue, :status_transition) do
@@ -1118,10 +1154,10 @@ defmodule SymphonyT3.Plan do
   end
 
   defp classify_resume_issue(issue, attached, config) do
-    if open_matching_role?(issue, config, :resume) do
-      classify_attached_resume_threads(issue, attached)
-    else
-      :not_resume
+    cond do
+      not open_matching_role?(issue, config, :resume) -> :not_resume
+      Config.qa_enabled?(config) and length(attached) > 1 -> :ambiguous_owner
+      true -> classify_attached_resume_threads(issue, attached)
     end
   end
 
@@ -1512,7 +1548,7 @@ defmodule SymphonyT3.Plan do
       cli_note <> "\n"
   end
 
-  defp build_resume_message(%{phase: "merging"} = action, _config, workflow_path, worker) do
+  defp build_resume_message(%{phase: "merging"} = action, config, workflow_path, worker) do
     cli_prefix = worker_cli_prefix(worker, workflow_path)
 
     """
@@ -1526,33 +1562,57 @@ defmodule SymphonyT3.Plan do
     Use this worker's Symphony CLI for status updates: #{cli_prefix}
     Only a verified merge advances Merging to Test through the Symphony CLI. Changed source, conflicts or failed checks return to In Review as the contract requires; human-requested rework uses the Project board. Never advance to Done or close the issue.
     If authorization, candidate binding, guard evidence or outcome cannot be verified, keep Merging and report the blocker for reconciliation.
+    #{regression_handoff(config, worker.workflow_path || workflow_path)}
     """
     |> String.trim()
   end
 
   defp build_resume_message(action, config, workflow_path, worker) do
     in_progress_state = List.first(config.states.in_progress)
-    next_state = List.first(config.states.hold)
     cli_prefix = worker_cli_prefix(worker, workflow_path)
 
-    step_three =
-      if is_binary(next_state) do
-        """
-        3. Once verification passes, transition the issue to #{next_state}:
-           #{cli_prefix} issue status "#{action.issue_ref}" --from "#{in_progress_state}" --to "#{next_state}"
-        """
-      else
-        "3. Once verification passes, report completion in T3.\n"
-      end
+    instructions = rework_delivery(config, action, cli_prefix, in_progress_state)
 
     """
     Issue #{action.issue_ref} entered #{action.status}.
     1. Before editing code, claim #{in_progress_state} (stop immediately on exit code 3 or 5; use the Machine A symphony-t3 binary path from the initial BRIEF if not on PATH):
        #{cli_prefix} issue status "#{action.issue_ref}" --from "#{action.status}" --to "#{in_progress_state}"
-    2. Complete the requested rework in this worktree.
-    #{String.trim_trailing(step_three)}
+    #{String.trim_trailing(instructions)}
     """
     |> String.trim()
+  end
+
+  defp regression_handoff(config, path) do
+    if Config.qa_enabled?(config) do
+      """
+      After entering Test, read the current QA handoff in #{path}. Save the Test event ID before regression.
+      Stay in Test until all required business paths pass on the real environment running the verified merge.
+      Local checks, fixtures, CI builds, login or health checks alone cannot advance Test to QA.
+      Use --from-event and --regression-archive with the verifier's evidence. Never manufacture evidence.
+      """
+    else
+      ""
+    end
+  end
+
+  defp rework_delivery(config, action, cli_prefix, in_progress_state) do
+    case {Config.qa_enabled?(config), config.states.hold} do
+      {true, _} ->
+        """
+        2. Before editing, check the current failure evidence, merged version and remaining rounds. For Test or QA returns, use a new fix branch and new PR from the current target.
+        3. Follow WORKFLOW.md for verification, review and a fresh Merging candidate. Never reuse an old approval, skip Test, advance to Done or close the issue.
+        """
+
+      {false, [next_state | _]} ->
+        """
+        2. Complete the requested rework in this worktree.
+        3. Once verification passes, transition the issue to #{next_state}:
+           #{cli_prefix} issue status "#{action.issue_ref}" --from "#{in_progress_state}" --to "#{next_state}"
+        """
+
+      {false, []} ->
+        "2. Complete the requested rework in this worktree.\n3. Once verification passes, report completion in T3.\n"
+    end
   end
 
   defp worker_cli_prefix(worker, fallback_workflow_path) do

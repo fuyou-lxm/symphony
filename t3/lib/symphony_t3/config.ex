@@ -18,6 +18,7 @@ defmodule SymphonyT3.Config do
     "status_field_id",
     "endpoint",
     "token_env",
+    "qa_rework_login",
     "base_ref",
     "model_selection",
     "max_concurrent_agents",
@@ -82,6 +83,7 @@ defmodule SymphonyT3.Config do
     :status_field_id,
     :endpoint,
     :token_env,
+    :qa_rework_login,
     :base_ref,
     :model_selection,
     :max_concurrent_agents,
@@ -103,6 +105,7 @@ defmodule SymphonyT3.Config do
           status_field_id: String.t() | nil,
           endpoint: String.t(),
           token_env: String.t() | nil,
+          qa_rework_login: String.t() | nil,
           base_ref: String.t() | nil,
           model_selection: map() | nil,
           max_concurrent_agents: pos_integer(),
@@ -125,6 +128,7 @@ defmodule SymphonyT3.Config do
          {:ok, status_field_id} <- parse_optional_string(Map.get(t3, "status_field_id"), "t3.status_field_id"),
          {:ok, endpoint} <- parse_endpoint(Map.get(t3, "endpoint")),
          {:ok, token_env} <- parse_optional_string(Map.get(t3, "token_env"), "t3.token_env"),
+         {:ok, qa_rework_login} <- parse_optional_string(t3["qa_rework_login"], "t3.qa_rework_login"),
          {:ok, base_ref} <- parse_base_ref(Map.get(t3, "base_ref")),
          {:ok, model_selection} <- parse_model_selection(Map.get(t3, "model_selection")),
          {:ok, max_concurrent_agents} <- parse_max_concurrent_agents(Map.get(t3, "max_concurrent_agents")),
@@ -134,7 +138,8 @@ defmodule SymphonyT3.Config do
              max_concurrent_agents: max_concurrent_agents,
              model_selection: model_selection
            }),
-         {:ok, {states, state_roles}} <- parse_states(t3) do
+         {:ok, {states, state_roles}} <- parse_states(t3),
+         :ok <- validate_qa_states(state_roles, qa_rework_login) do
       {:ok,
        %__MODULE__{
          repository: repository,
@@ -149,6 +154,7 @@ defmodule SymphonyT3.Config do
          status_field_id: status_field_id,
          endpoint: endpoint,
          token_env: token_env,
+         qa_rework_login: qa_rework_login,
          base_ref: base_ref,
          model_selection: model_selection,
          max_concurrent_agents: max_concurrent_agents,
@@ -161,6 +167,33 @@ defmodule SymphonyT3.Config do
 
   def from_workflow(_) do
     {:error, :invalid_config, "Workflow front matter must include a t3 configuration map", %{field: "t3"}}
+  end
+
+  @spec qa_enabled?(t()) :: boolean()
+  def qa_enabled?(%__MODULE__{state_roles: roles}), do: qa_roles?(roles)
+
+  defp qa_roles?(roles), do: match?({:hold, _}, roles["qa"]) and match?({:merging, _}, roles["merging"])
+
+  defp validate_qa_states(roles, login) do
+    required = %{
+      "qa" => :hold,
+      "test" => :hold,
+      "in review" => :hold,
+      "merging" => :merging,
+      "rework" => :resume,
+      "done" => :terminal
+    }
+
+    merging = Enum.any?(roles, fn {_, {role, _}} -> role == :merging end)
+    enabled = (merging and Map.has_key?(roles, "qa")) or not is_nil(login)
+
+    if enabled and not Enum.all?(required, fn {name, role} -> match?({^role, _}, roles[name]) end) do
+      {:error, :invalid_config,
+       "QA requires Merging, Rework, Done and hold states In Review, Test and QA in their respective roles",
+       %{field: "t3.states"}}
+    else
+      :ok
+    end
   end
 
   @spec resolve_token(t()) :: {:ok, String.t()} | {:error, :missing_token}

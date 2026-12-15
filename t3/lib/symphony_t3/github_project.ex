@@ -7,6 +7,7 @@ defmodule SymphonyT3.GitHubProject do
   alias SymphonyT3.Config
   alias SymphonyT3.Core
   alias SymphonyT3.IssueRef
+  alias SymphonyT3.Regression
 
   @max_status_event_lag_ms 15_000
   @status_timeline_batch_size 25
@@ -337,7 +338,7 @@ defmodule SymphonyT3.GitHubProject do
          {:ok, issues} <- normalize_project_items(items, config, field) do
       issues
       |> filter_and_sort_issues(open_only, statuses)
-      |> hydrate_status_transitions(config, token)
+      |> hydrate_status_transitions(config, token, Keyword.get(opts, :managed_refs, MapSet.new()))
     end
   end
 
@@ -351,14 +352,24 @@ defmodule SymphonyT3.GitHubProject do
   end
 
   @spec set_status(Config.t(), String.t(), String.t(), String.t()) :: {:ok, map()} | error_tuple()
-  def set_status(%Config{} = config, raw_ref, from, to)
+  @spec set_status(Config.t(), String.t(), String.t(), String.t(), String.t() | nil) :: {:ok, map()} | error_tuple()
+  @spec set_status(Config.t(), String.t(), String.t(), String.t(), String.t() | nil, Path.t() | nil) ::
+          {:ok, map()} | error_tuple()
+  def set_status(%Config{} = config, raw_ref, from, to, event \\ nil, archive \\ nil)
       when is_binary(raw_ref) and is_binary(from) and is_binary(to) do
     with {:ok, canonical_from, canonical_to} <- validate_transition_states(config, from, to),
+         :ok <- validate_qa_move(config, canonical_from, canonical_to, event, archive),
          {:ok, parsed} <- parse_issue_ref(raw_ref, config),
          {:ok, token} <- fetch_token(config),
+         :ok <- authorize_qa_rework(config, token, canonical_from, canonical_to),
          {:ok, field} <- resolve_status_field(config, token),
          {:ok, issue} <- fetch_single_project_issue(config, token, parsed, field),
-         :ok <- ensure_issue_open(issue) do
+         :ok <- ensure_issue_open(issue),
+         :ok <- check_handoff_event(issue, canonical_from, canonical_to, event),
+         :ok <-
+           check_regression(config, issue, canonical_from, canonical_to, archive, fn ->
+             fetch_single_project_issue(config, token, parsed, field)
+           end) do
       apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to)
     end
   end
@@ -647,12 +658,12 @@ defmodule SymphonyT3.GitHubProject do
     }
   end
 
-  defp hydrate_status_transitions(issues, %{states: %{merging: []}}, _token), do: {:ok, issues}
+  defp hydrate_status_transitions(issues, %{states: %{merging: []}}, _token, _managed_refs), do: {:ok, issues}
 
-  defp hydrate_status_transitions(issues, config, token) do
+  defp hydrate_status_transitions(issues, config, token, managed_refs) do
     target_ids =
       issues
-      |> Enum.filter(&needs_status_timeline?(&1, config))
+      |> Enum.filter(&needs_status_timeline?(&1, config, managed_refs))
       |> Enum.map(& &1.id)
 
     with {:ok, timeline_by_id} <- fetch_status_timeline_batches(target_ids, config, token, %{}) do
@@ -667,7 +678,11 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
-  defp needs_status_timeline?(issue, config) do
+  defp needs_status_timeline?(%{issue_state: "CLOSED"} = issue, config, managed_refs) do
+    Config.qa_enabled?(config) and same_name?(issue.state, "Done") and MapSet.member?(managed_refs, issue.ref)
+  end
+
+  defp needs_status_timeline?(issue, config, _managed_refs) do
     issue.issue_state == "OPEN" and is_binary(issue.id) and is_binary(issue.state) and
       not same_name?(issue.state, "Test") and
       not match?({:ok, {:terminal, _}}, Config.state_role(config, issue.state))
@@ -868,6 +883,95 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
+  defp check_regression(config, issue, from, to, archive, refresh) do
+    if regression_move?(config, {String.downcase(from), String.downcase(to)}) and same_name?(issue.state, from) do
+      # Large archives may take time to hash. Recheck the source cycle before writing.
+      with :ok <- Regression.verify(archive, issue),
+           {:ok, current} <- refresh.(),
+           :ok <- ensure_issue_open(current) do
+        confirm_test_cycle(issue, current)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp confirm_test_cycle(issue, current) do
+    if current.project_item_id == issue.project_item_id and current.state == issue.state and
+         current.status_transition == issue.status_transition do
+      :ok
+    else
+      handoff_conflict(current)
+    end
+  end
+
+  defp validate_qa_move(config, from, to, event, archive) do
+    move = {String.downcase(from), String.downcase(to)}
+
+    cond do
+      invalid_archive_flag?(config, move, archive) ->
+        {:error, :usage, "--regression-archive applies only to Test -> QA", %{}}
+
+      Config.qa_enabled?(config) and move in [{"test", "qa"}, {"qa", "rework"}] ->
+        if valid_event_id?(event) do
+          :ok
+        else
+          {:error, :transition_not_allowed, "QA handoff requires --from-event for the observed source cycle",
+           %{from: from, to: to}}
+        end
+
+      not is_nil(event) ->
+        {:error, :usage, "--from-event applies only to Test -> QA or QA -> Rework", %{}}
+
+      Config.qa_enabled?(config) and restricted_qa_move?(move) ->
+        {:error, :transition_not_allowed, "QA requires Test and may only return to Rework through the CLI",
+         %{from: from, to: to}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp regression_move?(config, move), do: Config.qa_enabled?(config) and move == {"test", "qa"}
+  defp invalid_archive_flag?(config, move, archive), do: not is_nil(archive) and not regression_move?(config, move)
+
+  defp restricted_qa_move?({same, same}), do: false
+  defp restricted_qa_move?({"test", target}), do: target != "rework"
+  defp restricted_qa_move?({from, to}), do: from == "qa" or to == "qa"
+
+  defp authorize_qa_rework(config, token, from, to) do
+    if Config.qa_enabled?(config) and same_name?(from, "QA") and same_name?(to, "Rework") do
+      with login when is_binary(login) <- config.qa_rework_login,
+           {:ok, data} <- run_graphql(config, token, "query T3QAViewer { viewer { login } }", %{}),
+           true <- same_name?(get_in(data, ["viewer", "login"]), login) do
+        :ok
+      else
+        {:error, _, _, _} = error -> error
+        _ -> {:error, :transition_not_allowed, "QA rework requires the configured QA account", %{from: from, to: to}}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp check_handoff_event(_issue, _from, _to, nil), do: :ok
+
+  defp check_handoff_event(issue, from, to, event) do
+    expected = if same_name?(from, "Test"), do: "Merging", else: "Test"
+
+    case issue.status_transition do
+      %{id: ^event, previous_status: previous} ->
+        if same_name?(previous, expected), do: :ok, else: handoff_conflict(issue)
+
+      _ ->
+        if same_name?(issue.state, to), do: :ok, else: handoff_conflict(issue)
+    end
+  end
+
+  defp handoff_conflict(issue) do
+    {:error, :state_conflict, "Missing, invalid or stale QA handoff event", %{ref: issue.ref, current: issue.state}}
+  end
+
   defp ensure_merging_entry(from_role, from, to_role, to) do
     allowed_from? =
       from_role == :in_progress or
@@ -911,7 +1015,11 @@ defmodule SymphonyT3.GitHubProject do
          %{to: status, role: role}}
 
       _ ->
-        ensure_test_entry(config, nil, nil, status)
+        if same_name?(status, "QA") and config.states.merging != [] do
+          {:error, :transition_not_allowed, "QA cannot be an initial status", %{to: status}}
+        else
+          ensure_test_entry(config, nil, nil, status)
+        end
     end
   end
 

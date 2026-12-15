@@ -48,6 +48,26 @@ defmodule SymphonyT3.ConfigTest do
     assert :error = Config.state_role(config, nil)
   end
 
+  test "QA handoff requires consistent roles and preserves generic hold workflows" do
+    front = valid_front_matter()
+    roles = Map.put(front["t3"]["states"], "hold", ["In Review", "Test", "QA"])
+    assert {:ok, generic} = Config.from_workflow(valid_front_matter(%{"states" => roles}))
+    refute Config.qa_enabled?(generic)
+    roles = Map.put(roles, "merging", ["Merging"])
+    assert {:ok, config} = Config.from_workflow(valid_front_matter(%{"states" => roles}))
+    assert Config.qa_enabled?(config)
+
+    invalid = Map.merge(roles, %{"hold" => ["Test", "In Review"], "dispatch" => ["QA"]})
+    assert {:error, :invalid_config, _, _} = Config.from_workflow(valid_front_matter(%{"states" => invalid}))
+
+    for key <- ["hold", "terminal", "resume", "merging"] do
+      assert {:error, :invalid_config, _, _} =
+               Config.from_workflow(
+                 valid_front_matter(%{"states" => Map.delete(roles, key), "qa_rework_login" => "qa-bot"})
+               )
+    end
+  end
+
   test "merging is an optional disjoint state category" do
     front = valid_front_matter()
     states = Map.put(front["t3"]["states"], "merging", ["Merging"])

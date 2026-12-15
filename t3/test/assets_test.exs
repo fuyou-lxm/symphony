@@ -152,6 +152,40 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(rendered, ".agents/skills/lead/SKILL.md")
     assert String.contains?(rendered, "https://github.com/fuyou-lxm/PowerAgent/issues/9")
     assert String.contains?(rendered, "Backlog -> Todo")
+    assert String.contains?(rendered, "Arbiter")
+    refute String.contains?(rendered, "Arbiter has no fallback")
+    assert String.contains?(rendered, "Never switch models to overturn a verdict")
+    assert String.contains?(rendered, "Escalate high risk")
+    assert String.contains?(rendered, "fresh independent Reviewer")
+
+    assert String.contains?(
+             rendered,
+             "codex/gpt-6.3-astra @high -> codex/gpt-6.2-astra @high -> antigravity/gemini-4-carbon @high"
+           )
+
+    target = %{
+      "providerInstanceId" => "codex",
+      "model" => "gpt-6.3-astra",
+      "options" => %{"reasoningEffort" => "high"}
+    }
+
+    for {name, role} <- [{"Arbiter", "research"}, {"Reviewer", "review"}] do
+      [_, raw] = Regex.run(~r/^- #{name} dispatch: `(.+)`$/m, rendered)
+      assert %{"role" => ^role, "target" => ^target, "isolation" => "shared"} = Jason.decode!(raw)
+    end
+
+    assert [[raw_fallback]] =
+             Regex.scan(~r/^- Arbiter fallback: `(.+)`$/m, rendered, capture: :all_but_first)
+
+    assert Jason.decode!(raw_fallback) == %{
+             "role" => "research",
+             "isolation" => "shared",
+             "target" => %{
+               "providerInstanceId" => "antigravity",
+               "model" => "gemini-4-carbon",
+               "options" => %{"thought_level" => "high"}
+             }
+           }
 
     assert String.contains?(
              rendered,

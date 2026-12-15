@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,7 @@ const OPTIONS = [
   { id: 'opt-review', name: 'In Review' },
   { id: 'opt-merging', name: 'Merging' },
   { id: 'opt-test', name: 'Test' },
+  { id: 'opt-qa', name: 'QA' },
   { id: 'opt-done', name: 'Done' },
 ];
 
@@ -124,6 +126,8 @@ const server = createServer((req, res) => {
           },
         },
       };
+    } else if (query.includes('T3QAViewer')) {
+      payload = { data: { viewer: { login: 'qa-bot' } } };
     } else if (query.includes('T3GetIssue')) {
       assert.ok(query.includes('assignees(first: 20)'), 'Expected T3GetIssue to request assignees');
       const entry = issuesState.get(variables.number);
@@ -147,6 +151,7 @@ const server = createServer((req, res) => {
         payload = { data: { repository: { issue: null } } };
       } else {
         const node = toIssueNode(entry);
+        node.timelineItems = { nodes: entry.timelineEvents ?? [] };
         if (entry.labels) {
           node.labels = { pageInfo: { hasNextPage: false }, nodes: entry.labels.map((name) => ({ name })) };
         }
@@ -1036,6 +1041,54 @@ Work on {{ issue.identifier }}
   assert.equal(selfEnqueuedPlan.body.data.actions.filter((action) => action.phase === 'merging').length, 1);
   assert.equal(mutationsCount, beforeMergingWrites);
 
+  const qaPath = join(dir, 'QA.md');
+  const qaWorkflow = (await readFile(mergingWorkflowPath, 'utf8'))
+    .replace('hold: [In Review, Test]', 'hold: [In Review, Test, QA]')
+    .replace('  states:', '  qa_rework_login: qa-bot\n  states:');
+  await writeFile(qaPath, qaWorkflow);
+  const qa = { ...issuesState.get(80), status: 'Test', statusUpdatedAt: '2026-12-09T12:00:00Z' };
+  const recordEvent = (previousStatus, id) => {
+    qa.timelineEvents = [{ id, project: { id: PROJECT_ID }, createdAt: qa.statusUpdatedAt, previousStatus, status: qa.status }];
+  };
+  recordEvent('Merging', 'test-1');
+  issuesState.set(80, qa);
+  const change = (from, to, id, ...extra) => runCli(['--workflow', qaPath, 'issue', 'status', 'Acme/PowerAgent#80',
+    '--from', from, '--to', to, '--from-event', id, ...extra]);
+  assert.equal((await change('Test', 'QA', 'test-0')).code, 3);
+  assert.equal((await change('Test', 'QA', 'test-1')).code, 5);
+  const mergedSha = 'a'.repeat(40);
+  const plan = { schemaVersion: 1, issueRef: 'Acme/PowerAgent#80', testEventId: 'test-1', mergedSha,
+    instanceId: 'staging', cases: [{ id: 'send', required: true, level: 'business' }] };
+  const runtime = { environment: 'real', testEventId: 'test-1', outcome: 'PASS', instanceId: 'staging', deployedSha: mergedSha, runId: 'run-1',
+    startedAt: '2026-12-09T12:00:01Z', finishedAt: '2026-12-09T12:03:02Z' };
+  const artifacts = [];
+  for (const [path, value] of [['plan.json', plan], ['runtime.json', runtime], ['send.json', { delivered: true }]]) {
+    const content = JSON.stringify(value);
+    await writeFile(join(dir, path), content);
+    artifacts.push({ path, bytes: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex') });
+  }
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, id: 'run-1',
+    candidate: { commit: mergedSha, dirty: false }, artifacts, plan: { artifact: 'plan.json', sha256: artifacts[0].sha256 },
+    results: [{ id: 'send', level: 'business', artifacts: ['send.json'], status: 'passed' }] }));
+  assert.equal(mutationsCount, beforeMergingWrites);
+  assert.equal((await change('Test', 'QA', 'test-1', '--regression-archive', dir)).body.data.changed, true);
+  recordEvent('Test', 'qa-1');
+  assert.equal((await change('QA', 'Rework', 'qa-0')).code, 3);
+  assert.equal((await change('QA', 'Rework', 'qa-1')).body.data.changed, true);
+  assert.equal(mutationsCount, beforeMergingWrites + 2);
+  recordEvent('QA', 'return-1');
+  const qaActions = async () => {
+    const plan = await runCli(['--workflow', qaPath, 'plan', '--threads', '-'], JSON.stringify(mergeThreads));
+    assert.equal(plan.code, 0);
+    return plan.body.data.actions.filter((action) => action.issue_ref === 'Acme/PowerAgent#80');
+  };
+  assert.equal((await qaActions())[0].thread_id, 'lead-80');
+  qa.status = 'Done';
+  recordEvent('QA', 'done-2');
+  assert.equal((await qaActions())[0].reason, 'qa_closure_mismatch');
+  qa.issueState = 'CLOSED';
+  assert.equal((await qaActions())[0].action, 'release');
+  assert.equal(mutationsCount, beforeMergingWrites + 2);
 } finally {
   server.close();
   await rm(dir, { recursive: true, force: true });
