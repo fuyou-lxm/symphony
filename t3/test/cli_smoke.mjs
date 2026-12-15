@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -358,7 +358,7 @@ Broken {{ missing_var }}
   const help = await runCli(['-h']);
   assert.equal(help.code, 0);
   assert.equal(help.body.ok, true);
-  assert.ok(help.body.data.commands.includes('plan --threads <path|->'));
+  assert.ok(help.body.data.commands.includes('plan --threads <path|-> [--qa-inbox <dir>]'));
   assert.ok(help.body.data.commands.some((cmd) => cmd.startsWith('issue create ')));
   assert.ok(help.body.data.commands.includes('issue enroll <ref> --status <state>'));
 
@@ -1046,18 +1046,25 @@ Work on {{ issue.identifier }}
     .replace('hold: [In Review, Test]', 'hold: [In Review, Test, QA]')
     .replace('  states:', '  qa_rework_login: qa-bot\n  states:');
   await writeFile(qaPath, qaWorkflow);
-  const qa = { ...issuesState.get(80), status: 'Test', statusUpdatedAt: '2026-12-09T12:00:00Z' };
+  // Use a synthetic #248. No live credentials, T3 sends or Project writes.
+  issuesState.delete(80);
+  const qa = { id: 'I_248', number: 248, title: 'Pilot', body: 'Synthetic', issueState: 'OPEN',
+    itemId: 'PVTI_248', assignees: [], status: 'Test', statusUpdatedAt: '2026-12-09T12:00:00Z' };
   const recordEvent = (previousStatus, id) => {
     qa.timelineEvents = [{ id, project: { id: PROJECT_ID }, createdAt: qa.statusUpdatedAt, previousStatus, status: qa.status }];
   };
   recordEvent('Merging', 'test-1');
-  issuesState.set(80, qa);
-  const change = (from, to, id, ...extra) => runCli(['--workflow', qaPath, 'issue', 'status', 'Acme/PowerAgent#80',
+  issuesState.set(248, qa);
+  const pilot = { threadId: 'lead-248', managed: true, issue_ref: 'Acme/PowerAgent#248',
+    issues: [{ scope: 'Acme/PowerAgent', key: '248' }], status: 'completed', activeRunId: null,
+    pendingRequestCount: 0, updatedAt: '2026-12-09T12:00:01Z' };
+  mergeThreads[0] = pilot;
+  const change = (from, to, id, ...extra) => runCli(['--workflow', qaPath, 'issue', 'status', 'Acme/PowerAgent#248',
     '--from', from, '--to', to, '--from-event', id, ...extra]);
   assert.equal((await change('Test', 'QA', 'test-0')).code, 3);
   assert.equal((await change('Test', 'QA', 'test-1')).code, 5);
   const mergedSha = 'a'.repeat(40);
-  const plan = { schemaVersion: 1, issueRef: 'Acme/PowerAgent#80', testEventId: 'test-1', mergedSha,
+  const plan = { schemaVersion: 1, issueRef: 'Acme/PowerAgent#248', testEventId: 'test-1', mergedSha,
     instanceId: 'staging', cases: [{ id: 'send', required: true, level: 'business' }] };
   const runtime = { environment: 'real', testEventId: 'test-1', outcome: 'PASS', instanceId: 'staging', deployedSha: mergedSha, runId: 'run-1',
     startedAt: '2026-12-09T12:00:01Z', finishedAt: '2026-12-09T12:03:02Z' };
@@ -1068,8 +1075,49 @@ Work on {{ issue.identifier }}
     artifacts.push({ path, bytes: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex') });
   }
   await writeFile(join(dir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, id: 'run-1',
-    candidate: { commit: mergedSha, dirty: false }, artifacts, plan: { artifact: 'plan.json', sha256: artifacts[0].sha256 },
-    results: [{ id: 'send', level: 'business', artifacts: ['send.json'], status: 'passed' }] }));
+    scope: 'synthetic QA handoff', custodian: 'fixture', createdAt: runtime.finishedAt, retentionUntil: '2027-01-01',
+    candidate: { commit: mergedSha, dirty: false, inputs: [{ path: 'test/cli_smoke.mjs',
+      sha256: createHash('sha256').update(await readFile('test/cli_smoke.mjs')).digest('hex') }] },
+    artifacts, plan: { artifact: 'plan.json', sha256: artifacts[0].sha256 },
+    review: { decision: 'accepted', reviewer: 'Verifier', artifacts: ['send.json'] },
+    results: [{ id: 'send', level: 'business', summary: 'synthetic observation', artifacts: ['send.json'], status: 'passed' }] }));
+  assert.equal(mutationsCount, beforeMergingWrites);
+  const inventory = await runCli(['--workflow', qaPath, 'qa', 'inventory']);
+  assert.equal(inventory.body.data.items.find((item) => item.issue_ref === plan.issueRef).classification, 'from_merging');
+  const inbox = await mkdtemp(join(dir, 'inbox-'));
+  const bundle = await mkdtemp(join(inbox, 'bundle-'));
+  for (const file of ['manifest.json', 'plan.json', 'runtime.json', 'send.json']) {
+    await cp(join(dir, file), join(bundle, file));
+  }
+  const flags = ['--threads', '-', '--qa-inbox', inbox];
+  const snapshot = JSON.stringify(mergeThreads);
+  const wakePlan = async (threads = snapshot) => {
+    const result = await runCli(['--workflow', qaPath, 'plan', ...flags], threads);
+    assert.equal(result.code, 0);
+    return result.body.data.actions.filter((a) => a.issue_ref === plan.issueRef);
+  };
+  assert.deepEqual(await wakePlan(), []);
+  await writeFile(join(bundle, 'ready.json'), JSON.stringify({
+    schemaVersion: 1, projectId: PROJECT_ID, issueRef: plan.issueRef, testEventId: plan.testEventId,
+    worker: 'default', threadId: pilot.threadId, instanceId: runtime.instanceId, runId: runtime.runId, mergedSha,
+    manifestSha256: createHash('sha256').update(await readFile(join(bundle, 'manifest.json'))).digest('hex'),
+  }));
+  const busy = JSON.stringify([{ ...pilot, status: 'running' }, mergeThreads[1]]);
+  assert.deepEqual(await wakePlan(busy), []);
+  const [wake] = await wakePlan();
+  assert.equal(wake.action, 'qa_ready');
+  assert.deepEqual(wake.tool_calls, []);
+  const claim = (threads) => runCli(['--workflow', qaPath, 'qa', 'claim', wake.claim_id, ...flags], threads);
+  assert.equal((await claim(busy)).code, 3);
+  const claims = await Promise.all([claim(snapshot), claim(snapshot)]);
+  assert.deepEqual(claims.map((result) => result.code).sort(), [0, 3]);
+  const calls = claims.find((result) => result.code === 0).body.data.tool_calls;
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].tool, 't3_thread_send');
+  assert.equal(calls[0].arguments.threadId, pilot.threadId);
+  assert.equal(calls[0].arguments.clientRequestId, wake.client_request_id);
+  assert.match(calls[0].arguments.message, /--from Test --to QA --from-event "test-1"/);
+  assert.equal((await wakePlan())[0].reason, 'qa_outcome_pending');
   assert.equal(mutationsCount, beforeMergingWrites);
   assert.equal((await change('Test', 'QA', 'test-1', '--regression-archive', dir)).body.data.changed, true);
   recordEvent('Test', 'qa-1');
@@ -1080,9 +1128,9 @@ Work on {{ issue.identifier }}
   const qaActions = async () => {
     const plan = await runCli(['--workflow', qaPath, 'plan', '--threads', '-'], JSON.stringify(mergeThreads));
     assert.equal(plan.code, 0);
-    return plan.body.data.actions.filter((action) => action.issue_ref === 'Acme/PowerAgent#80');
+    return plan.body.data.actions.filter((action) => action.issue_ref === 'Acme/PowerAgent#248');
   };
-  assert.equal((await qaActions())[0].thread_id, 'lead-80');
+  assert.equal((await qaActions())[0].thread_id, 'lead-248');
   qa.status = 'Done';
   recordEvent('QA', 'done-2');
   assert.equal((await qaActions())[0].reason, 'qa_closure_mismatch');

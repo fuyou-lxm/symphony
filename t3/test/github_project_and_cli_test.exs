@@ -2101,7 +2101,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
   test "CLI validates usage, invalid workflows, invalid threads files, prompt template errors, logger, rescue, and exit codes",
        ctx do
     assert {:ok, %{name: "symphony-t3", commands: commands}} = CLI.evaluate(["--help"])
-    assert "plan --threads <path|->" in commands
+    assert "plan --threads <path|-> [--qa-inbox <dir>]" in commands
     assert Enum.any?(commands, &String.starts_with?(&1, "issue create "))
     assert "issue enroll <ref> --status <state>" in commands
     assert {:ok, %{name: "symphony-t3"}} = CLI.evaluate(["-h"])
@@ -2445,6 +2445,7 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
       "candidate" => %{"commit" => sha, "dirty" => false},
       "artifacts" => artifacts,
       "plan" => %{"artifact" => "frozen.json", "sha256" => hd(artifacts)["sha256"]},
+      "review" => %{"decision" => "accepted", "reviewer" => "Verifier", "artifacts" => ["observations/send.txt"]},
       "results" => [Map.merge(result, opts[:result] || %{}), skipped]
     }
 
@@ -2510,6 +2511,277 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     File.rm!(Path.join(ctx.dir, "runtime.json"))
     File.ln_s!("frozen.json", Path.join(ctx.dir, "runtime.json"))
     reject.()
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  defp qa_pool(ctx) do
+    prefix = qa_workflow(ctx)
+
+    workers = """
+      workers:
+        - id: ming
+          t3_project_id: proj-ming
+          max_concurrent_agents: 1
+        - id: kang
+          environment_id: env-kang
+          t3_project_id: proj-kang
+          workflow_path: /opt/worker/WORKFLOW.md
+          cli_path: /opt/bin/symphony-t3
+          max_concurrent_agents: 1
+    """
+
+    wf = File.read!(ctx.workflow_path)
+    File.write!(ctx.workflow_path, String.replace(wf, "  states:", workers <> "  states:"))
+    qa_item(ctx, "Merging", "Test", "E1")
+    prefix
+  end
+
+  defp qa_lead(worker) do
+    %{
+      "worker" => worker,
+      "projectId" => "proj-#{worker}",
+      "threadId" => "original",
+      "activeRunId" => nil,
+      "pendingRequestCount" => 0,
+      "status" => "completed",
+      "managed" => true,
+      "issue_ref" => "Acme/PowerAgent#10",
+      "issues" => [%{"scope" => "Acme/PowerAgent", "key" => "10"}]
+    }
+  end
+
+  defp publish(ctx, worker, opts \\ []) do
+    archive = Path.join(ctx.dir, opts[:name] || "bundle")
+    regression_archive(archive, opts)
+    hash = :crypto.hash(:sha256, File.read!(Path.join(archive, "manifest.json"))) |> Base.encode16(case: :lower)
+
+    ready = %{
+      "schemaVersion" => 1,
+      "projectId" => "PVT_1",
+      "issueRef" => "Acme/PowerAgent#10",
+      "testEventId" => "E1",
+      "instanceId" => "stage-a",
+      "mergedSha" => String.duplicate("a", 40),
+      "runId" => "R1",
+      "manifestSha256" => hash,
+      "worker" => worker,
+      "threadId" => "original"
+    }
+
+    ready = if worker == "kang", do: Map.put(ready, "workerArchive", "/opt/archive/R1"), else: ready
+    File.write!(Path.join(archive, "ready.json"), Jason.encode!(Map.merge(ready, opts[:marker] || %{})))
+  end
+
+  defp qa_args(ctx, threads, unavailable \\ []) do
+    path = Path.join(ctx.dir, "snapshot.json")
+
+    File.write!(
+      path,
+      Jason.encode!(%{"threads" => threads, "unavailableWorkers" => unavailable, "observedWorkers" => ["ming", "kang"]})
+    )
+
+    ["--threads", path, "--qa-inbox", ctx.dir]
+  end
+
+  test "only a unique, observed, idle original Lead can claim verified evidence once across the worker pool", ctx do
+    prefix = qa_pool(ctx)
+    owner = qa_lead("kang")
+    local = qa_lead("ming")
+    publish(ctx, "kang")
+    publish(ctx, "kang", name: "copy")
+    plan = fn threads -> CLI.evaluate(prefix ++ ["plan"] ++ qa_args(ctx, threads)) end
+    assert {:ok, %{actions: [%{reason: "qa_owner_missing_or_ambiguous"}]}} = plan.([owner, local])
+    assert {:ok, %{actions: [%{reason: "qa_owner_conflict"}]}} = plan.([local])
+    assert {:ok, %{actions: [%{reason: "qa_owner_missing_or_ambiguous"}]}} = plan.([])
+
+    assert {:ok, %{actions: [%{reason: "qa_incomplete_pool"}]}} =
+             CLI.evaluate(prefix ++ ["plan"] ++ qa_args(ctx, [owner], ["ming"]))
+
+    flags = qa_args(ctx, [owner])
+
+    for partial <- [%{}, %{"observedWorkers" => ["kang"]}, %{"nextCursor" => 8, "observedWorkers" => ["ming", "kang"]}] do
+      File.write!(Enum.at(flags, 1), Jason.encode!(Map.put(partial, "threads", [owner])))
+      assert {:ok, %{actions: [%{reason: "qa_incomplete_pool"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ flags)
+    end
+
+    for fields <- [
+          %{"activeRunId" => "running"},
+          %{"pendingRequestCount" => 1},
+          %{"blockedOnThreadWait" => true},
+          %{"pendingBackgroundTasks" => [%{}]},
+          %{"waitingForInput" => true},
+          %{"projectId" => "other"},
+          %{"pendingQuestionRequestIds" => ["question"]},
+          %{"archived" => true},
+          %{"snoozed" => true}
+        ] do
+      assert {:ok, %{actions: []}} = plan.([Map.merge(owner, fields)])
+    end
+
+    for status <- ~w(preparing queued starting running waiting interrupted cancelled rolled_back) do
+      assert {:ok, %{actions: []}} = plan.([%{owner | "status" => status}])
+    end
+
+    busy = %{owner | "threadId" => "other", "issue_ref" => "Acme/PowerAgent#22", "issues" => [], "status" => "running"}
+    assert {:ok, %{actions: [], summary: %{skipped_capacity: 1}}} = plan.([owner, busy])
+    assert {:ok, %{actions: [%{action: "qa_ready", tool_calls: []} = candidate], summary: summary}} = plan.([owner])
+    assert candidate.worker == "kang"
+    assert summary.available_slots_after == 1
+    assert {:ok, %{actions: [^candidate]}} = plan.([owner])
+    claim = prefix ++ ["qa", "claim", candidate.claim_id]
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(claim ++ qa_args(ctx, [%{owner | "status" => "queued"}]))
+
+    args = claim ++ qa_args(ctx, [owner])
+    outcomes = 1..2 |> Task.async_stream(fn _ -> CLI.evaluate(args) end, ordered: false) |> Enum.map(&elem(&1, 1))
+
+    assert [{:ok, %{tool_calls: [%{tool: "t3_thread_send", arguments: args}]}}] =
+             Enum.filter(outcomes, &(elem(&1, 0) == :ok))
+
+    assert Enum.any?(outcomes, &match?({:error, :state_conflict, _, _}, &1))
+    assert args["threadId"] == "original"
+    assert args["environmentId"] == "env-kang"
+    assert args["clientRequestId"] == candidate.client_request_id
+    assert args["message"] =~ "/opt/bin/symphony-t3"
+    assert args["message"] =~ ~s(--from Test --to QA --from-event "E1" --regression-archive "/opt/archive/R1")
+    assert {:ok, %{actions: [%{reason: "qa_outcome_pending", tool_calls: []}]}} = plan.([owner])
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(claim ++ qa_args(ctx, [owner]))
+
+    qa_item(ctx, "Merging", "Test", "E2")
+    assert {:ok, %{actions: []}} = plan.([owner])
+    change = %{"testEventId" => "E2"}
+    publish(ctx, "kang", marker: change, plan: change, runtime: change)
+    assert {:ok, %{actions: [%{action: "qa_ready"} = next]}} = plan.([owner])
+    refute next.client_request_id == candidate.client_request_id
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(claim ++ qa_args(ctx, [owner]))
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "planning ignores foreign, unsealed and stale archives and rejects wrong versions or incomplete journeys", ctx do
+    prefix = qa_pool(ctx)
+    args = qa_args(ctx, [qa_lead("ming")])
+    plan = fn -> CLI.evaluate(prefix ++ ["plan"] ++ args) end
+    assert {:ok, %{actions: []}} = plan.()
+
+    for mismatch <- [%{"projectId" => "wrong"}, %{"issueRef" => "other/repo#10"}, %{"testEventId" => "old"}] do
+      publish(ctx, "ming", marker: mismatch)
+      assert {:ok, %{actions: []}} = plan.()
+    end
+
+    for overrides <- [
+          [marker: %{"runId" => "R2"}],
+          [marker: %{"threadId" => "bad\ntext"}],
+          [marker: %{"worker" => "foreign"}],
+          [marker: %{"instanceId" => "other"}],
+          [marker: %{"manifestSha256" => "other"}],
+          [marker: %{"mergedSha" => String.duplicate("b", 40)}],
+          [runtime: %{"environment" => "mock"}],
+          [runtime: %{"deployedSha" => String.duplicate("b", 40)}],
+          [manifest: %{"results" => []}],
+          [result: %{"status" => "failed"}],
+          [plan: %{"issueRef" => "other/repo#10"}],
+          [runtime: %{"testEventId" => "old"}]
+        ] do
+      publish(ctx, "ming", overrides)
+      assert {:ok, %{actions: [%{reason: "qa_invalid_evidence"}]}} = plan.()
+    end
+
+    publish(ctx, "kang", marker: %{"workerArchive" => "/evil/../unsafe"})
+    assert {:ok, %{actions: [%{reason: "qa_invalid_evidence"}]}} = plan.()
+    publish(ctx, "ming")
+
+    for previous <- ["", "Todo"] do
+      qa_item(ctx, previous, "Test", "E1")
+      assert {:ok, %{actions: []}} = plan.()
+    end
+
+    qa_item(ctx, "Merging", "Test", "E1")
+    assert {:ok, %{actions: [%{claim_id: id}]}} = plan.()
+    claim = prefix ++ ["qa", "claim", id] ++ args
+    Agent.update(ctx.agent, &%{&1 | mode: :gql_not_found})
+    assert {:error, :not_found, _, _} = CLI.evaluate(claim)
+    Agent.update(ctx.agent, &%{&1 | mode: :normal})
+    publish(ctx, "kang", name: "copy")
+    assert {:ok, %{actions: [%{reason: "qa_ambiguous_evidence"}]}} = plan.()
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(claim)
+    File.rm_rf!(Path.join(ctx.dir, "copy"))
+    assert {:ok, %{tool_calls: [%{arguments: call}]}} = CLI.evaluate(claim)
+    refute Map.has_key?(call, "environmentId")
+    assert call["message"] =~ Path.join(ctx.dir, "bundle")
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "single worker rechecks the item and archive after the dry plan", ctx do
+    prefix = qa_workflow(ctx)
+    qa_item(ctx, "Merging", "Test", "E1")
+    lead = Map.drop(qa_lead("ming"), ["worker", "projectId"])
+    args = qa_args(ctx, [lead])
+    publish(ctx, "default", manifest: %{"review" => %{"decision" => "pending"}})
+    assert {:ok, %{actions: [%{reason: "qa_invalid_evidence"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ args)
+    publish(ctx, "default")
+    assert {:ok, %{actions: [%{claim_id: id}]}} = CLI.evaluate(prefix ++ ["plan"] ++ args)
+    claim = prefix ++ ["qa", "claim", id] ++ args
+    File.write!(Path.join(ctx.dir, "bundle/observations/send.txt"), "changed after plan")
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(claim)
+    publish(ctx, "default")
+
+    Agent.update(ctx.agent, fn state ->
+      %{state | mode: :new_test_cycle, queries: [{"T3GetIssue", %{}}, {"T3GetIssue", %{}}]}
+    end)
+
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(claim)
+    assert Path.wildcard(Path.join(ctx.dir, ".qa-attempt-*")) == []
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "no QA configuration or no explicit inbox leaves the ordinary planner alone", ctx do
+    prefix = ["--workflow", ctx.workflow_path]
+    assert {:error, :invalid_config, _, _} = CLI.evaluate(prefix ++ ["qa", "inventory"])
+    assert {:error, :invalid_config, _, _} = CLI.evaluate(prefix ++ ["plan"] ++ qa_args(ctx, []))
+    qa_pool(ctx)
+    publish(ctx, "ming")
+    args = qa_args(ctx, [qa_lead("ming")])
+    assert {:ok, %{actions: []}} = CLI.evaluate(prefix ++ ["plan"] ++ Enum.take(args, 2))
+    assert {:error, :usage, _, _} = CLI.evaluate(prefix ++ ["qa", "claim", "id"] ++ Enum.take(args, 2))
+    assert {:error, :invalid_config, _, _} = CLI.evaluate(prefix ++ ["plan"] ++ List.replace_at(args, 3, "relative"))
+    assert {:error, :usage, _, _} = CLI.evaluate(prefix ++ ["plan"] ++ args ++ ["--qa-inbox", ctx.dir])
+
+    File.write!(
+      ctx.workflow_path,
+      String.replace(File.read!(ctx.workflow_path), "  states:", "  assignees: [someone]\n  states:")
+    )
+
+    assert {:ok, %{actions: [%{reason: "qa_ineligible"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ args)
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "read-only Test inventory separates event sources and does not require valid archives", ctx do
+    prefix = qa_workflow(ctx)
+    qa_item(ctx, "Merging", "Test", "E1")
+
+    Agent.update(ctx.agent, fn s ->
+      [item] = s.items
+      event = hd(item["content"]["timelineItems"]["nodes"])
+
+      extras =
+        for {n, previous} <- [{11, ""}, {12, "Todo"}, {13, nil}] do
+          nodes = if previous, do: [%{event | "previousStatus" => previous}], else: []
+          project_item("PVTI_#{n}", n, "Test", extra: %{"timelineItems" => %{"nodes" => nodes}})
+        end
+
+      %{s | items: [item | extras] ++ [project_item("PVTI_14", 14, "Todo")]}
+    end)
+
+    assert {:ok, %{items: items, counts: counts}} = CLI.evaluate(prefix ++ ["qa", "inventory"])
+
+    assert Enum.map(items, & &1.classification) == [
+             "from_merging",
+             "missing_previous",
+             "other_source",
+             "unverified_event"
+           ]
+
+    assert counts["from_merging"] == 1
+    assert hd(items).event_id == "E1"
     assert Agent.get(ctx.agent, & &1.mutations) == []
   end
 

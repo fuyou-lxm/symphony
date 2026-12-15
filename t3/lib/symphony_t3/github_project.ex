@@ -338,7 +338,7 @@ defmodule SymphonyT3.GitHubProject do
          {:ok, issues} <- normalize_project_items(items, config, field) do
       issues
       |> filter_and_sort_issues(open_only, statuses)
-      |> hydrate_status_transitions(config, token, Keyword.get(opts, :managed_refs, MapSet.new()))
+      |> hydrate_status_transitions(config, token, opts)
     end
   end
 
@@ -660,10 +660,10 @@ defmodule SymphonyT3.GitHubProject do
 
   defp hydrate_status_transitions(issues, %{states: %{merging: []}}, _token, _managed_refs), do: {:ok, issues}
 
-  defp hydrate_status_transitions(issues, config, token, managed_refs) do
+  defp hydrate_status_transitions(issues, config, token, opts) do
     target_ids =
       issues
-      |> Enum.filter(&needs_status_timeline?(&1, config, managed_refs))
+      |> Enum.filter(&needs_status_timeline?(&1, config, opts))
       |> Enum.map(& &1.id)
 
     with {:ok, timeline_by_id} <- fetch_status_timeline_batches(target_ids, config, token, %{}) do
@@ -678,13 +678,16 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
-  defp needs_status_timeline?(%{issue_state: "CLOSED"} = issue, config, managed_refs) do
+  defp needs_status_timeline?(%{issue_state: "CLOSED"} = issue, config, opts) do
+    managed_refs = Keyword.get(opts, :managed_refs, MapSet.new())
     Config.qa_enabled?(config) and same_name?(issue.state, "Done") and MapSet.member?(managed_refs, issue.ref)
   end
 
-  defp needs_status_timeline?(issue, config, _managed_refs) do
+  defp needs_status_timeline?(issue, config, opts) do
+    include_test = Config.qa_enabled?(config) and Keyword.get(opts, :test_events, false)
+
     issue.issue_state == "OPEN" and is_binary(issue.id) and is_binary(issue.state) and
-      not same_name?(issue.state, "Test") and
+      (include_test or not same_name?(issue.state, "Test")) and
       not match?({:ok, {:terminal, _}}, Config.state_role(config, issue.state))
   end
 

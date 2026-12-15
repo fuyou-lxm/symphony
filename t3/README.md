@@ -3,7 +3,7 @@
 `symphony-t3` 是一个独立的 Elixir 命令行工具（`app: :symphony_t3`），用于把 GitHub Issues 和 GitHub Projects V2 看板接入 T3 Code 会话调度：
 
 1. 通过 GitHub GraphQL 读取仓库 Issue 与 Project V2 单选 `Status` 字段。
-2. 根据观测到的看板 Issue 与 T3 线程快照，纯函数、确定性地计算调度计划（`plan`），一次调用直接产出可执行的 T3 `tool_calls`。
+2. 根据观测到的看板 Issue 与 T3 线程快照，纯函数、确定性地计算调度计划（`plan`），常规动作直接返回 T3 `tool_calls`。可选的 Test 回归唤醒需要发送前复查。
 3. 复用上游 `SymphonyElixir.PromptBuilder` 从 `WORKFLOW.md` 渲染任务 Prompt，不启动 `:symphony_elixir`、`:phoenix` 或 `SymphonyElixir.Orchestrator`。
 4. 提供带写前校验、关单保护、幂等判断与写后读回核验的建单、入板与状态流转命令（`issue create`、`issue enroll`、`issue status`）。
 
@@ -121,7 +121,9 @@ symphony-t3 --help
 symphony-t3 [--workflow PATH] doctor
 symphony-t3 [--workflow PATH] issues list [--status S1,S2] [--open | --all]
 symphony-t3 [--workflow PATH] issues get <owner/repo#number>
-symphony-t3 [--workflow PATH] plan --threads <path|->
+symphony-t3 [--workflow PATH] plan --threads <path|-> [--qa-inbox <dir>]
+symphony-t3 [--workflow PATH] qa inventory
+symphony-t3 [--workflow PATH] qa claim <claim-id> --threads <path|-> --qa-inbox <dir>
 symphony-t3 [--workflow PATH] prompt <owner/repo#number> [--attempt N]
 symphony-t3 [--workflow PATH] issue create --title <title> (--body <text> | --body-file <path|->) --status <state> [--label <name>] [--assignee <login>]
 symphony-t3 [--workflow PATH] issue enroll <owner/repo#number> --status <state>
@@ -190,7 +192,9 @@ CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈
 
 证据缺失或不匹配时，交接命令退出 5 并保留 Test。CLI 校验归档的关联和完整性，真实环境观察由受信 Verifier 提供。Lead 仍需对照实际合并记录、部署回执和业务断言，禁止补造或改写报告。业务回归通过只允许移交 QA，正式验收和关单由外部验收方负责。
 
-`plan` 只读取状态和事件，不执行验收。QA 空闲时释放开发槽位，保留原会话。正常归档要求同时读到 `Done`、`CLOSED`、`COMPLETED` 和最近的 `QA → Done` 事件。非终态的 `NOT_PLANNED` / `DUPLICATE` 关闭按取消归档。异常时按下表对账。
+[回归就绪交接协议](QA-HANDOFF.md) 说明 KOMP 的 `ready.json`、双机分工、去重、回执对账及旧单处理。`qa inventory` 只盘点 Test 事件。为 `plan` 显式传入 `--qa-inbox` 才会校验归档并选择空闲的原 Lead。只有执行阶段的 `qa claim` 会在控制目录写入尝试记录。
+
+`plan` 不执行验收。QA 空闲时释放开发槽位，保留原会话。正常归档要求同时读到 `Done`、`CLOSED`、`COMPLETED` 和最近的 `QA → Done` 事件。非终态的 `NOT_PLANNED` / `DUPLICATE` 关闭按取消归档。异常时按下表对账。
 
 | 报告 | 处理 |
 | --- | --- |
@@ -248,6 +252,7 @@ symphony-t3 merge preflight "$repo" "$source_sha" "$target_sha"
 - **可执行 `tool_calls`**：每个输出动作均附带可直接按序执行的 `tool_calls`：
   - `dispatch`：内联渲染 `WORKFLOW.md` Prompt，按序返回调用：`t3_thread_launch`（使用临时标题 `"[owner/repo#N]"`）、`link_issue`（本地 worker 专有，将 `"$launched.threadId"` 替换为真实线程 ID）、`t3_thread_update`（仅在 `link_issue` 成功后改名为 `K-N · ...` / `#N · ...`）、`t3_thread_group`（`action: "ungroup"`，移出继承的 `Schedules` 等分组）和 `t3_thread_organize`（`action: "unpin"`，保证不置顶）。
   - `repair`：针对仍停留在精确临时标题的托管 Run 补链和/或改短标题；处于 `Rework`、`Merging` 或终态的未关联 Run 上报 `repair_deferred`；多个候选上报 `ambiguous_repair`。
+  - `qa_ready`：只读候选，`tool_calls` 为空。执行前按协议复查并领取。
   - `resume`：返回 `t3_thread_send`（`mode: "queue"`），Rework 提示原线程先认领 `In Progress` 再修改代码。Merging 提示原 Lead 执行上述合约。
   - `release`：返回 `t3_thread_organize`（`action: "archive"`）。
   - `report`：`tool_calls` 为 `[]`，供编排线程上报 Inbox（原因包括 `binding_conflict`、`thread_error`、`missing_thread_for_resume`、`orphan_thread_error`、`dispatch_thread_idle`、`resume_unclaimed`、`repair_deferred`、`ambiguous_repair`、`merging_worker_unavailable`、`merging_hold_activity_pending`、`merging_outcome_pending`、`merging_owner_missing_or_ambiguous`、`merging_owner_conflict`）。
