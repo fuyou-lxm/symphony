@@ -1690,7 +1690,8 @@ defmodule SymphonyT3.Plan do
       After entering Test, read the current QA handoff in #{path}. Save the Test event ID before regression.
       Stay in Test until all required business paths pass on the real environment running the verified merge.
       Local checks, fixtures, CI builds, login or health checks alone cannot advance Test to QA.
-      Use --from-event and --regression-archive with the verifier's evidence. Never manufacture evidence.
+      Preserve pending evidence unchanged. Review the originals and verify the accepted copy with --require-pass.
+      Use --from-event and --regression-archive with the accepted copy only. Never manufacture evidence.
       """
     else
       ""

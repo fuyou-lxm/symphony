@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1065,6 +1065,7 @@ Work on {{ issue.identifier }}
   assert.equal((await change('Test', 'QA', 'test-1')).code, 5);
   const mergedSha = 'a'.repeat(40);
   const plan = { schemaVersion: 1, issueRef: 'Acme/PowerAgent#248', testEventId: 'test-1', mergedSha,
+    projectItemId: qa.itemId, projectId: PROJECT_ID, leadThreadId: pilot.threadId,
     instanceId: 'staging', cases: [{ id: 'send', required: true, level: 'business' }] };
   const runtime = { environment: 'real', testEventId: 'test-1', outcome: 'PASS', instanceId: 'staging', deployedSha: mergedSha, runId: 'run-1',
     startedAt: '2026-12-09T12:00:01Z', finishedAt: '2026-12-09T12:03:02Z' };
@@ -1074,13 +1075,14 @@ Work on {{ issue.identifier }}
     await writeFile(join(dir, path), content);
     artifacts.push({ path, bytes: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex') });
   }
-  await writeFile(join(dir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, id: 'run-1',
+  const manifest = { schemaVersion: 1, id: 'run-1',
     scope: 'synthetic QA handoff', custodian: 'fixture', createdAt: runtime.finishedAt, retentionUntil: '2027-01-01',
     candidate: { commit: mergedSha, dirty: false, inputs: [{ path: 'test/cli_smoke.mjs',
       sha256: createHash('sha256').update(await readFile('test/cli_smoke.mjs')).digest('hex') }] },
     artifacts, plan: { artifact: 'plan.json', sha256: artifacts[0].sha256 },
-    review: { decision: 'accepted', reviewer: 'Verifier', artifacts: ['send.json'] },
-    results: [{ id: 'send', level: 'business', summary: 'synthetic observation', artifacts: ['send.json'], status: 'passed' }] }));
+    review: { decision: 'pending', reviewer: null, artifacts: [] },
+    results: [{ id: 'send', level: 'business', summary: 'synthetic observation', artifacts: ['send.json'], status: 'passed' }] };
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest));
   assert.equal(mutationsCount, beforeMergingWrites);
   const inventory = await runCli(['--workflow', qaPath, 'qa', 'inventory']);
   assert.equal(inventory.body.data.items.find((item) => item.issue_ref === plan.issueRef).classification, 'from_merging');
@@ -1097,15 +1099,17 @@ Work on {{ issue.identifier }}
     return result.body.data.actions.filter((a) => a.issue_ref === plan.issueRef);
   };
   assert.deepEqual(await wakePlan(), []);
+  const rawDigest = createHash('sha256').update(await readFile(join(bundle, 'manifest.json'))).digest('hex');
   await writeFile(join(bundle, 'ready.json'), JSON.stringify({
     schemaVersion: 1, projectId: PROJECT_ID, issueRef: plan.issueRef, testEventId: plan.testEventId,
     worker: 'default', threadId: pilot.threadId, instanceId: runtime.instanceId, runId: runtime.runId, mergedSha,
-    manifestSha256: createHash('sha256').update(await readFile(join(bundle, 'manifest.json'))).digest('hex'),
+    manifestSha256: rawDigest, reviewDecision: 'pending', outcome: 'PASS', planSha256: artifacts[0].sha256,
   }));
   const busy = JSON.stringify([{ ...pilot, status: 'running' }, mergeThreads[1]]);
   assert.deepEqual(await wakePlan(busy), []);
   const [wake] = await wakePlan();
   assert.equal(wake.action, 'qa_ready');
+  assert.equal(wake.review_decision, 'pending');
   assert.deepEqual(wake.tool_calls, []);
   const claim = (threads) => runCli(['--workflow', qaPath, 'qa', 'claim', wake.claim_id, ...flags], threads);
   assert.equal((await claim(busy)).code, 3);
@@ -1119,7 +1123,30 @@ Work on {{ issue.identifier }}
   assert.match(calls[0].arguments.message, /--from Test --to QA --from-event "test-1"/);
   assert.equal((await wakePlan())[0].reason, 'qa_outcome_pending');
   assert.equal(mutationsCount, beforeMergingWrites);
-  assert.equal((await change('Test', 'QA', 'test-1', '--regression-archive', dir)).body.data.changed, true);
+  assert.equal((await change('Test', 'QA', 'test-1', '--regression-archive', bundle)).code, 5);
+  assert.equal(mutationsCount, beforeMergingWrites);
+
+  const reviewed = await mkdtemp(join(dir, 'reviewed-'));
+  for (const {path} of manifest.artifacts) await cp(join(bundle, path), join(reviewed, path));
+  const review = JSON.stringify({ reviewer: pilot.threadId, decision: 'accepted', checked: ['send.json'] });
+  await mkdir(join(reviewed, 'review'));
+  const reviewPath = 'review/lead-review.json';
+  await writeFile(join(reviewed, reviewPath), review);
+  await writeFile(join(reviewed, 'manifest.json'), JSON.stringify({
+    ...manifest, previous: { id: manifest.id, manifestSha256: rawDigest },
+    artifacts: [...manifest.artifacts, { path: reviewPath, bytes: Buffer.byteLength(review),
+      sha256: createHash('sha256').update(review).digest('hex') }],
+    review: { decision: 'accepted', reviewer: pilot.threadId, artifacts: [reviewPath] },
+  }));
+  const reviewedManifest = await readFile(join(reviewed, 'manifest.json'));
+  const mislabeled = JSON.parse(reviewedManifest);
+  mislabeled.review.artifacts = ['send.json'];
+  await writeFile(join(reviewed, 'manifest.json'), JSON.stringify(mislabeled));
+  assert.equal((await change('Test', 'QA', 'test-1', '--regression-archive', reviewed)).code, 5);
+  assert.equal(mutationsCount, beforeMergingWrites);
+  await writeFile(join(reviewed, 'manifest.json'), reviewedManifest);
+  assert.equal((await change('Test', 'QA', 'test-1', '--regression-archive', reviewed)).body.data.changed, true);
+  assert.equal(createHash('sha256').update(await readFile(join(bundle, 'manifest.json'))).digest('hex'), rawDigest);
   recordEvent('Test', 'qa-1');
   assert.equal((await change('QA', 'Rework', 'qa-0')).code, 3);
   assert.equal((await change('QA', 'Rework', 'qa-1')).body.data.changed, true);

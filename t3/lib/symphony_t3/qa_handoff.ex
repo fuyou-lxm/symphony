@@ -103,7 +103,8 @@ defmodule SymphonyT3.QAHandoff do
     cycle = digest([config.project_id, issue.ref, event])
 
     with {:error, :enoent} <- File.lstat(receipt(inbox, cycle)),
-         {:ok, evidence} <- Regression.evidence(root, issue),
+         {:ok, evidence, decision} <-
+           Regression.wake_evidence(root, Map.put(issue, :project_id, config.project_id), marker),
          true <- Map.take(marker, Map.keys(evidence)) == evidence,
          %{"worker" => worker, "threadId" => thread, "runId" => run} <- marker,
          true <- Enum.all?([worker, thread, run, event, marker["instanceId"]], &safe_id?/1),
@@ -124,6 +125,7 @@ defmodule SymphonyT3.QAHandoff do
         merged_sha: evidence["mergedSha"],
         instance_id: evidence["instanceId"],
         manifest_sha256: evidence["manifestSha256"],
+        review_decision: decision,
         client_request_id: request,
         claim_id: digest([identity, archive, issue.project_item_id, env, project])
       }
@@ -167,14 +169,17 @@ defmodule SymphonyT3.QAHandoff do
   defp send_arguments(action, config, workflow_path) do
     worker = Config.worker_by_id(config, action.worker)
 
+    {instructions, reviewed_path} = handoff_review(action)
+
     message = """
     SYMPHONY_T3_QA_V1 #{action.client_request_id}
     Resume only the original Lead of #{action.issue_ref} in Test. Read #{worker.workflow_path || workflow_path}.
     Recheck open Project item #{action.item_id}, Merging -> Test event #{action.event_id}, ownership, Workpad merge #{action.merged_sha},
     frozen required scope, deployment on #{action.instance_id}, and original business observations for run #{action.run_id}.
     Verify manifest.json SHA256 #{action.manifest_sha256} in #{action.archive}. Never reconstruct evidence.
-    Only after every required real-environment path passes, run:
-    #{worker.cli_path || "symphony-t3"} --workflow "#{worker.workflow_path || workflow_path}" issue status "#{action.issue_ref}" --from Test --to QA --from-event "#{action.event_id}" --regression-archive "#{action.archive}"
+    #{instructions}
+    Only after every required real-environment path passes and the accepted archive passes --require-pass, run:
+    #{worker.cli_path || "symphony-t3"} --workflow "#{worker.workflow_path || workflow_path}" issue status "#{action.issue_ref}" --from Test --to QA --from-event "#{action.event_id}" --regression-archive "#{reviewed_path}"
     Read back issues get for this Issue and require the new Test -> QA event. No blind retries on unknown outcomes.
     If stale, incomplete or blocked, stop and report. Do not change the event, rerun development, close or set Done.
     """
@@ -188,4 +193,17 @@ defmodule SymphonyT3.QAHandoff do
 
     if worker.environment_id, do: Map.put(args, "environmentId", worker.environment_id), else: args
   end
+
+  defp handoff_review(%{review_decision: "pending"}) do
+    {"""
+     This archive is pending review. Never submit or edit it. Do not claim In Progress.
+     Follow the repository review process. Only on actual acceptance create a separate reviewed copy.
+     Check its previous manifest digest against the original SHA256 above. Verify the same frozen plan, run,
+     deployment, original observations and cleanup. Set reviewed_archive to that copy's absolute path.
+     If the review cannot be completed or the evidence has changed, stop in Test.
+     """, "$reviewed_archive"}
+  end
+
+  defp handoff_review(%{review_decision: "accepted", archive: archive}),
+    do: {"Recheck the accepted review and its evidence before handoff.", archive}
 end

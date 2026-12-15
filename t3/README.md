@@ -189,6 +189,7 @@ CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈
 - `manifest.json` 的 `schemaVersion` 为 1，`id` 为运行 ID，`candidate.dirty` 为 false。将计划、`runtime.json` 和业务证据登记在 `artifacts`，包含相对路径 `path`、字节数 `bytes` 和小写 `sha256`。不允许链接、越界或重复路径。
 - `plan.artifact` 及 `plan.sha256` 指向冻结计划。计划除原有 `schemaVersion: 1` 和 `cases` 外，记录 `issueRef`、`testEventId`、`mergedSha` 和目标 `instanceId`。至少有一个必测的 `business` 或 `browser` 业务场景。清单 `results` 必须逐项匹配计划的 ID 和证据层级，所有必测项均为 `passed`，并引用实际观察附件。
 - 归档根目录的 `runtime.json` 记录 `environment: "real"`、`outcome: "PASS"`、`instanceId`、`testEventId`、`runId`、`deployedSha`、`startedAt`、`finishedAt`。实际运行 SHA 应与已核验的合并 SHA 和候选 commit 一致。时间为带时区的 ISO 8601，执行不能早于本轮进入 Test。
+- 清单的 `review.decision` 必须为 `accepted`，`review.reviewer` 非空，`review.artifacts` 至少包含一个已核验的评审附件。待评审归档可触发原 Lead 复核，交接时须传入评审通过的独立副本。
 
 证据缺失或不匹配时，交接命令退出 5 并保留 Test。CLI 校验归档的关联和完整性，真实环境观察由受信 Verifier 提供。Lead 仍需对照实际合并记录、部署回执和业务断言，禁止补造或改写报告。业务回归通过只允许移交 QA，正式验收和关单由外部验收方负责。
 

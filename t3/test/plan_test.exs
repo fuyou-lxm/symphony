@@ -2275,6 +2275,7 @@ defmodule SymphonyT3.PlanTest do
     assert wake.arguments["message"] =~ "/current/WORKFLOW.md"
     assert wake.arguments["message"] =~ "real environment"
     assert wake.arguments["message"] =~ "--regression-archive"
+    assert wake.arguments["message"] =~ "accepted copy with --require-pass"
 
     for bad <- [nil, %{previous_status: "Merging"}, %{previous_status: "Todo"}] do
       plan = Plan.compute([%{item | status_transition: bad}, next], active, config)

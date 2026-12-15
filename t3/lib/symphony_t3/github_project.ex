@@ -889,7 +889,7 @@ defmodule SymphonyT3.GitHubProject do
   defp check_regression(config, issue, from, to, archive, refresh) do
     if regression_move?(config, {String.downcase(from), String.downcase(to)}) and same_name?(issue.state, from) do
       # Large archives may take time to hash. Recheck the source cycle before writing.
-      with :ok <- Regression.verify(archive, issue),
+      with :ok <- Regression.verify(archive, Map.put(issue, :project_id, config.project_id)),
            {:ok, current} <- refresh.(),
            :ok <- ensure_issue_open(current) do
         confirm_test_cycle(issue, current)
