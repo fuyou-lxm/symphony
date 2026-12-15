@@ -19,6 +19,7 @@ defmodule SymphonyT3.Config do
     "endpoint",
     "token_env",
     "qa_rework_login",
+    "budget_shadow",
     "base_ref",
     "model_selection",
     "max_concurrent_agents",
@@ -84,6 +85,7 @@ defmodule SymphonyT3.Config do
     :endpoint,
     :token_env,
     :qa_rework_login,
+    :budget_shadow,
     :base_ref,
     :model_selection,
     :max_concurrent_agents,
@@ -106,6 +108,7 @@ defmodule SymphonyT3.Config do
           endpoint: String.t(),
           token_env: String.t() | nil,
           qa_rework_login: String.t() | nil,
+          budget_shadow: boolean(),
           base_ref: String.t() | nil,
           model_selection: map() | nil,
           max_concurrent_agents: pos_integer(),
@@ -139,6 +142,7 @@ defmodule SymphonyT3.Config do
              model_selection: model_selection
            }),
          {:ok, {states, state_roles}} <- parse_states(t3),
+         :ok <- validate_shadow(Map.get(t3, "budget_shadow", false), states),
          :ok <- validate_qa_states(state_roles, qa_rework_login) do
       {:ok,
        %__MODULE__{
@@ -155,6 +159,7 @@ defmodule SymphonyT3.Config do
          endpoint: endpoint,
          token_env: token_env,
          qa_rework_login: qa_rework_login,
+         budget_shadow: Map.get(t3, "budget_shadow", false),
          base_ref: base_ref,
          model_selection: model_selection,
          max_concurrent_agents: max_concurrent_agents,
@@ -167,6 +172,21 @@ defmodule SymphonyT3.Config do
 
   def from_workflow(_) do
     {:error, :invalid_config, "Workflow front matter must include a t3 configuration map", %{field: "t3"}}
+  end
+
+  defp validate_shadow(false, _states), do: :ok
+
+  defp validate_shadow(true, %{merging: ["Merging"], in_progress: ["In Progress"], resume: ["Rework"], hold: hold})
+       when is_list(hold) do
+    if "Test" in hold and "In Review" in hold, do: :ok, else: shadow_config_error()
+  end
+
+  defp validate_shadow(_, _states), do: shadow_config_error()
+
+  defp shadow_config_error do
+    {:error, :invalid_config,
+     "t3.budget_shadow must be a boolean. Enabling it requires the PowerAgent Merging and Test workflow.",
+     %{field: "t3.budget_shadow"}}
   end
 
   @spec qa_enabled?(t()) :: boolean()

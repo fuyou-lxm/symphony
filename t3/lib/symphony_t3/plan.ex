@@ -956,6 +956,9 @@ defmodule SymphonyT3.Plan do
 
   defp matching_role_reports(issue, attached, config) do
     case classify_resume_issue(issue, attached, config) do
+      :invalid_event ->
+        [issue_report(issue, "invalid_rework_event")]
+
       :ambiguous_owner ->
         [issue_report(issue, "ambiguous_rework_owner")]
 
@@ -1165,7 +1168,8 @@ defmodule SymphonyT3.Plan do
         {acc, slots, skipped}
 
       Map.fetch!(slots, worker_id) > 0 ->
-        revision = Map.get(issue, :status_updated_at) || Map.get(issue, :updated_at) || "none"
+        event = rework_event(issue, config)
+        revision = event || Map.get(issue, :status_updated_at) || Map.get(issue, :updated_at) || "none"
 
         action =
           %{
@@ -1175,6 +1179,7 @@ defmodule SymphonyT3.Plan do
             status: issue.state,
             client_request_id: "resume:#{issue.ref}:#{revision}"
           }
+          |> maybe_put_arg(:rework_event_id, event)
           |> maybe_put_worker(worker_id, config)
 
         {[action | acc], Map.update!(slots, worker_id, &(&1 - 1)), skipped}
@@ -1187,8 +1192,18 @@ defmodule SymphonyT3.Plan do
   defp classify_resume_issue(issue, attached, config) do
     cond do
       not open_matching_role?(issue, config, :resume) -> :not_resume
-      Config.qa_enabled?(config) and length(attached) > 1 -> :ambiguous_owner
+      (Config.qa_enabled?(config) or config.budget_shadow) and length(attached) > 1 -> :ambiguous_owner
+      rework_event(issue, config) == :invalid -> :invalid_event
       true -> classify_attached_resume_threads(issue, attached)
+    end
+  end
+
+  # Only a witnessed Test return can be submitted for a budget opinion.
+  # The opaque event ID is also interpolated into a shell command in the brief.
+  defp rework_event(issue, config) do
+    if config.budget_shadow and named_state?(issue.state, "rework") and previous_state?(issue, "test") do
+      id = Map.get(issue.status_transition, :id)
+      if is_binary(id) and Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id), do: id, else: :invalid
     end
   end
 
@@ -1678,11 +1693,22 @@ defmodule SymphonyT3.Plan do
     """
     Issue #{action.issue_ref} entered #{action.status}.
     1. Before editing code, claim #{in_progress_state} (stop immediately on exit code 3 or 5; use the Machine A symphony-t3 binary path from the initial BRIEF if not on PATH):
-       #{cli_prefix} issue status "#{action.issue_ref}" --from "#{action.status}" --to "#{in_progress_state}"
+       #{cli_prefix} issue status "#{action.issue_ref}" --from "#{action.status}" --to "#{in_progress_state}"#{rework_claim_suffix(action)}
     #{String.trim_trailing(instructions)}
     """
     |> String.trim()
   end
+
+  defp rework_claim_suffix(%{rework_event_id: id}) do
+    """
+     --from-event "#{id}"
+       Test -> Rework. Save this event and the claim receipt. Stop unless exit 0, changed=true and a fresh issues get confirms Rework -> In Progress. No opinion without a matching claim_event_id.
+       At the repair or total cap follow the repository Lead budget protocol. Shadow Arbiter advice never grants rounds. Pause in In Review for human approval.
+    """
+    |> String.trim_trailing()
+  end
+
+  defp rework_claim_suffix(_action), do: ""
 
   defp regression_handoff(config, path) do
     if Config.qa_enabled?(config) do
@@ -1699,7 +1725,7 @@ defmodule SymphonyT3.Plan do
   end
 
   defp rework_delivery(config, action, cli_prefix, in_progress_state) do
-    case {Config.qa_enabled?(config), config.states.hold} do
+    case {Config.qa_enabled?(config) or Map.has_key?(action, :rework_event_id), config.states.hold} do
       {true, _} ->
         """
         2. Before editing, check the current failure evidence, merged version and remaining rounds. For Test or QA returns, use a new fix branch and new PR from the current target.

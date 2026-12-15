@@ -24,6 +24,7 @@ dialyzer:
 
 smoke:
 	$(MIX) escript.build
+	node --test test/poweragent-budget.test.mjs
 	node test/cli_smoke.mjs
 
 install:

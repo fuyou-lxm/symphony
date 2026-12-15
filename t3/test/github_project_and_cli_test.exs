@@ -445,7 +445,8 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
           reply =
             {200, %{"data" => %{"updateProjectV2ItemFieldValue" => %{"projectV2Item" => %{"id" => vars["itemId"]}}}}}
 
-          {reply, %{state | items: updated_items, mutations: [vars | state.mutations]}}
+          readback = Map.get(state, :readback_items, updated_items)
+          {reply, %{state | items: readback, mutations: [vars | state.mutations]}}
       end
     end
 
@@ -2318,6 +2319,91 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
              CLI.evaluate(prefix ++ ["issue", "enroll", ref, "--status", "Todo"])
 
     assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "guarded Test return claims reject stale, duplicate and non-Test events", ctx do
+    prefix = qa_workflow(ctx)
+
+    claim =
+      prefix ++
+        ["issue", "status", "Acme/PowerAgent#10", "--from", "Rework", "--to", "In Progress", "--from-event", "return-1"]
+
+    assert {:error, :usage, _, _} = CLI.evaluate(claim)
+
+    File.write!(
+      ctx.workflow_path,
+      String.replace(File.read!(ctx.workflow_path), "  states:", "  budget_shadow: true\n  states:")
+    )
+
+    for {from, to, id} <- [
+          {"Test", "Rework", "return-2"},
+          {"QA", "Rework", "return-1"},
+          {"In Review", "Rework", "return-1"},
+          {"Rework", "In Progress", "claim-1"}
+        ] do
+      qa_item(ctx, from, to, id)
+      assert {:error, :state_conflict, _, _} = CLI.evaluate(claim)
+    end
+
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+    qa_item(ctx, "Test", "Rework", "return-1")
+
+    assert {:ok, %{changed: true, rework_event_id: "return-1", project_item_id: "PVTI_10", claim_event_id: nil}} =
+             CLI.evaluate(claim)
+
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(claim)
+    assert length(Agent.get(ctx.agent, & &1.mutations)) == 1
+  end
+
+  test "readback ties the claim to adjacent events from the same project", ctx do
+    qa_workflow(ctx)
+    config = %{ctx.config | states: Map.put(ctx.config.states, :merging, ["Merging"])}
+
+    events =
+      for {from, to, id, time} <- [
+            {"Merging", "Test", "test-1", "01"},
+            {"Test", "Rework", "return-1", "02"},
+            {"Rework", "In Progress", "claim-1", "03"}
+          ] do
+        %{
+          "previousStatus" => from,
+          "status" => to,
+          "id" => id,
+          "createdAt" => "2026-12-09T#{time}:00:00Z",
+          "project" => %{"id" => "PVT_1"}
+        }
+      end
+
+    get = fn nodes ->
+      item = project_item("PVTI_10", 10, "In Progress", extra: %{"timelineItems" => %{"nodes" => nodes}})
+      Agent.update(ctx.agent, &%{&1 | items: [item]})
+      {:ok, issue} = GitHubProject.get_issue(%{config | budget_shadow: true}, "Acme/PowerAgent#10")
+      Map.get(issue.status_transition, :rework)
+    end
+
+    assert %{id: "return-1", test_started_at: "2026-12-09T01:00:00Z"} = get.(events)
+    assert is_nil(get.(tl(events)))
+    assert is_nil(get.(List.update_at(events, 0, &put_in(&1, ["project", "id"], "other"))))
+    assert is_nil(get.(List.update_at(events, 1, &Map.put(&1, "previousStatus", "QA"))))
+    assert is_nil(get.([hd(events) | events]))
+
+    source =
+      project_item("PVTI_10", 10, "Rework",
+        status_updated_at: "2026-12-09T02:00:00Z",
+        extra: %{"timelineItems" => %{"nodes" => Enum.take(events, 2)}}
+      )
+
+    readback = project_item("PVTI_10", 10, "In Progress", extra: %{"timelineItems" => %{"nodes" => events}})
+    Agent.update(ctx.agent, &Map.merge(&1, %{items: [source], readback_items: [readback]}))
+
+    assert {:ok, %{claim_event_id: "claim-1", test_started_at: "2026-12-09T01:00:00Z"}} =
+             GitHubProject.set_status(
+               %{config | budget_shadow: true},
+               "Acme/PowerAgent#10",
+               "Rework",
+               "In Progress",
+               "return-1"
+             )
   end
 
   test "QA handoff verifies the source event, its predecessor and the QA writer before mutations", ctx do
