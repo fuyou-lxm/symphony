@@ -189,6 +189,23 @@ CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈
 | `rework_assignee_mismatch` | 研发负责人已超出扫描范围，核对原负责人。 |
 | `ambiguous_rework_owner` | 有多个托管会话，核对唯一原 Lead 后再唤醒。 |
 
+### PowerAgent 的 Arbiter 与 Reviewer
+
+PowerAgent 模板将冲突仲裁和独立审查分成两次委派。Lead 仍由 worker 的 `model_selection` 选择，Builder 沿用目标仓库的配置。两次委派都只读，分别检查实际执行模型。
+
+| 用途 | T3 role | 首选 | 备用 |
+| --- | --- | --- | --- |
+| Arbiter 在改动前判断双方意图和冲突风险 | `research` | GPT-6.3 Astra High | 无。不可用、证据不足或高风险时转人工决策 |
+| Reviewer 审查验证后的候选 SHA | `review` | GPT-6.3 Astra High | 按仓库允许的条件依次使用 GPT-6.2 Astra High、Gemini 4 Carbon High |
+
+部署模板前，核对每台执行机上 KOMP 的 `team-models.md`。如存在 Reviewer 覆盖，整行使用以下顺序。Arbiter 是模板中的任务名，旧版 KOMP 不识别 `arbiter:` 配置键。
+
+```text
+reviewer: codex/gpt-6.3-astra @high -> codex/gpt-6.2-astra @high -> antigravity/gemini-4-carbon @high
+```
+
+模板只指导新启动的 Lead。更新模板不会替换已安装的工作流或切换在途会话。冲突裁决不能替代独立审查，也不改变已进入 Merging 的合并守卫。
+
 ### 只读合并预检
 
 ```bash

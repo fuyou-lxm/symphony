@@ -152,6 +152,25 @@ defmodule SymphonyT3.AssetsTest do
     assert String.contains?(rendered, ".agents/skills/lead/SKILL.md")
     assert String.contains?(rendered, "https://github.com/fuyou-lxm/PowerAgent/issues/9")
     assert String.contains?(rendered, "Backlog -> Todo")
+    assert String.contains?(rendered, "Arbiter")
+    assert String.contains?(rendered, "no fallback")
+    assert String.contains?(rendered, "fresh independent Reviewer")
+
+    assert String.contains?(
+             rendered,
+             "codex/gpt-6.3-astra @high -> codex/gpt-6.2-astra @high -> antigravity/gemini-4-carbon @high"
+           )
+
+    target = %{
+      "providerInstanceId" => "codex",
+      "model" => "gpt-6.3-astra",
+      "options" => %{"reasoningEffort" => "high"}
+    }
+
+    for {name, role} <- [{"Arbiter", "research"}, {"Reviewer", "review"}] do
+      [_, raw] = Regex.run(~r/^- #{name} dispatch: `(.+)`$/m, rendered)
+      assert %{"role" => ^role, "target" => ^target, "isolation" => "shared"} = Jason.decode!(raw)
+    end
 
     assert String.contains?(
              rendered,
