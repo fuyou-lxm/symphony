@@ -864,7 +864,8 @@ defmodule SymphonyT3.Plan do
   end
 
   defp verified_closure?(%{issue_state: "CLOSED", state_reason: "COMPLETED"} = issue, config) do
-    named_state?(issue.state, "done") and previous_state?(issue, "qa") and role_for(issue, config) == :terminal
+    named_state?(issue.state, "done") and role_for(issue, config) == :terminal and
+      (previous_state?(issue, "qa") or trusted_test_completion?(issue, config))
   end
 
   defp verified_closure?(%{issue_state: "CLOSED", state_reason: reason} = issue, config)
@@ -873,6 +874,13 @@ defmodule SymphonyT3.Plan do
   end
 
   defp verified_closure?(_, _), do: false
+
+  defp trusted_test_completion?(issue, %{test_completion_login: login}) when is_binary(login) do
+    previous_state?(issue, "test") and
+      named_state?(get_in(issue, [:status_transition, :closed_by]), String.downcase(login))
+  end
+
+  defp trusted_test_completion?(_issue, _config), do: false
 
   defp previous_state?(issue, name), do: named_state?(get_in(issue, [:status_transition, :previous_status]), name)
   defp named_state?(state, name) when is_binary(state), do: String.downcase(String.trim(state)) == name

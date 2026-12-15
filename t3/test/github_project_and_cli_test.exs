@@ -77,7 +77,11 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
               nil
 
             issue_node ->
-              %{"id" => id, "timelineItems" => Map.get(issue_node, "timelineItems", %{"nodes" => []})}
+              %{
+                "id" => id,
+                "timelineItems" => Map.get(issue_node, "timelineItems", %{"nodes" => []}),
+                "completion" => Map.get(issue_node, "completion")
+              }
           end
         end)
 
@@ -2279,6 +2283,78 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
 
     item = project_item("PVTI_10", 10, to, extra: %{"timelineItems" => %{"nodes" => [event]}})
     Agent.update(ctx.agent, &%{&1 | items: [item]})
+  end
+
+  test "Test completion verifies the closing actor and the current closure event", ctx do
+    prefix = qa_workflow(ctx)
+
+    File.write!(
+      ctx.workflow_path,
+      String.replace(File.read!(ctx.workflow_path), "  states:", "  test_completion_login: qa-bot\n  states:")
+    )
+
+    {:ok, %{config: front}} = SymphonyT3.Core.load_workflow(ctx.workflow_path)
+    {:ok, config} = Config.from_workflow(front)
+
+    event = %{
+      "project" => %{"id" => "PVT_1"},
+      "id" => "Done1",
+      "createdAt" => "2026-12-09T03:00:01Z",
+      "previousStatus" => "Test",
+      "status" => "Done"
+    }
+
+    closure = %{
+      "nodes" => [%{"id" => "Closed1", "createdAt" => "2026-12-09T03:00:00Z", "actor" => %{"login" => "qa-bot"}}]
+    }
+
+    install = fn observed ->
+      item =
+        project_item("PVTI_10", 10, "Done",
+          issue_state: "CLOSED",
+          extra: %{"stateReason" => "COMPLETED", "timelineItems" => %{"nodes" => [event]}, "completion" => observed}
+        )
+
+      Agent.update(ctx.agent, &%{&1 | items: [item]})
+    end
+
+    install.(closure)
+    assert {:ok, %{status_transition: %{closed_by: "qa-bot"}}} = GitHubProject.get_issue(config, "Acme/PowerAgent#10")
+    opts = [open_only: false, managed_refs: MapSet.new(["Acme/PowerAgent#10"])]
+    assert {:ok, [%{status_transition: %{closed_by: "qa-bot"}} = issue]} = GitHubProject.list_issues(config, opts)
+    run = [%{managed: true, thread_id: "lead", status: "idle", issue_ref: issue.ref, updated_at: nil}]
+    assert [%{action: "release"}] = SymphonyT3.Plan.compute([issue], run, config).actions
+    queries = Agent.get(ctx.agent, & &1.queries)
+
+    for name <- ["T3GetIssue", "T3IssueStatusTimelines"] do
+      assert Enum.any?(queries, fn {q, _} -> q =~ name and q =~ "CLOSED_EVENT" and q =~ "actor { login }" end)
+    end
+
+    for observed <- [
+          nil,
+          %{"nodes" => []},
+          %{"nodes" => [nil]},
+          put_in(closure, ["nodes", Access.at(0), "actor"], nil),
+          put_in(closure, ["nodes", Access.at(0), "id"], ""),
+          put_in(closure, ["nodes", Access.at(0), "createdAt"], "invalid"),
+          put_in(closure, ["nodes", Access.at(0), "createdAt"], "2026-12-09T02:00:00Z"),
+          put_in(closure, ["nodes", Access.at(0), "createdAt"], "2026-12-09T03:00:02Z")
+        ] do
+      install.(observed)
+      assert {:ok, i} = GitHubProject.get_issue(config, "Acme/PowerAgent#10")
+      refute Map.has_key?(i.status_transition, :closed_by)
+      assert [%{reason: "qa_closure_mismatch"}] = SymphonyT3.Plan.compute([i], run, config).actions
+    end
+
+    install.(put_in(closure, ["nodes", Access.at(0), "actor", "login"], "developer"))
+    assert {:ok, i} = GitHubProject.get_issue(config, "Acme/PowerAgent#10")
+    assert [%{reason: "qa_closure_mismatch"}] = SymphonyT3.Plan.compute([i], run, config).actions
+    Agent.update(ctx.agent, &%{&1 | mutations: []})
+
+    assert {:error, :transition_not_allowed, _, _} =
+             CLI.evaluate(prefix ++ ["issue", "status", "Acme/PowerAgent#10", "--from", "Test", "--to", "Done"])
+
+    assert Agent.get(ctx.agent, & &1.mutations) == []
   end
 
   test "QA cannot be created, enrolled, skipped or used to bypass rework", ctx do

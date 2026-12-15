@@ -199,7 +199,7 @@ CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈
 
 [回归就绪交接协议](QA-HANDOFF.md) 说明如何用 `node scripts/qa-ready.mjs` 在原件之外生成 `ready.json`，并介绍双机分工、去重、回执对账及旧单处理。`qa inventory` 只盘点 Test 事件。为 `plan` 显式传入 `--qa-inbox` 才会校验归档并选择空闲的原 Lead。只有执行阶段的 `qa claim` 会在控制目录写入尝试记录。
 
-`plan` 不执行验收。QA 空闲时释放开发槽位，保留原会话。正常归档要求同时读到 `Done`、`CLOSED`、`COMPLETED` 和最近的 `QA → Done` 事件。非终态的 `NOT_PLANNED` / `DUPLICATE` 关闭按取消归档。异常时按下表对账。
+`plan` 不执行验收。QA 空闲时释放开发槽位，保留原会话。正常归档要求同时读到 `Done`、`CLOSED`、`COMPLETED` 和最近的 `QA → Done` 事件。已明确授权的外部回归脚本可配置 `t3.test_completion_login`，在真实回归通过后直接关单。此时也接受该账号触发的 `Test → Done`，无须补写 QA。选项默认关闭。身份依据 GitHub 的最新 ClosedEvent，而非将状态改为 Done 的 Project 自动化账号。关闭事件须在状态事件前 15 秒内，两者必须对应同一次完成。账号授权会覆盖同账号下的其他关单程序，应使用专用账号。缺少关闭事件、其他账号或其他来源状态仍报告异常。Symphony 信任该外部脚本的验收结论，不重新解析评论判定测试通过，开发 CLI 仍禁止写入 Done。非终态的 `NOT_PLANNED` / `DUPLICATE` 关闭按取消归档。异常时按下表对账。
 
 | 报告 | 处理 |
 | --- | --- |

@@ -26,11 +26,24 @@ defmodule SymphonyT3.GitHubProject do
   }
   """
 
+  @completion_fields """
+  completion: timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
+    nodes {
+      ... on ClosedEvent {
+        id
+        createdAt
+        actor { login }
+      }
+    }
+  }
+  """
+
   @issue_status_timelines_query """
   query T3IssueStatusTimelines($ids: [ID!]!) {
     nodes(ids: $ids) {
       ... on Issue {
         id
+        __T3_COMPLETION__
         timelineItems(last: 5, itemTypes: [PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]) {
           nodes {
             ... on ProjectV2ItemStatusChangedEvent {
@@ -723,7 +736,8 @@ defmodule SymphonyT3.GitHubProject do
   defp fetch_status_timeline_batches(ids, config, token, acc) do
     {batch, rest} = Enum.split(ids, @status_timeline_batch_size)
 
-    with {:ok, data} <- run_graphql(config, token, @issue_status_timelines_query, %{ids: batch}) do
+    with {:ok, data} <-
+           run_graphql(config, token, status_timeline_query(@issue_status_timelines_query, config), %{ids: batch}) do
       merged =
         data
         |> Map.get("nodes")
@@ -739,7 +753,11 @@ defmodule SymphonyT3.GitHubProject do
 
   defp status_timeline_query(query, config) do
     fields = if config.states.merging == [], do: "", else: @status_timeline_fields
-    String.replace(query, "__T3_STATUS_TIMELINE__", fields)
+    completion = if is_nil(config.test_completion_login), do: "", else: @completion_fields
+
+    query
+    |> String.replace("__T3_STATUS_TIMELINE__", fields <> "\n__T3_COMPLETION__")
+    |> String.replace("__T3_COMPLETION__", completion)
   end
 
   defp status_transition(_node, %{states: %{merging: []}}, _status, _updated_at), do: nil
@@ -767,8 +785,24 @@ defmodule SymphonyT3.GitHubProject do
         created_at: latest["createdAt"]
       }
       |> attach_rework_cycle(rest, config)
+      |> attach_test_completion(node, config)
     else
       _ -> nil
+    end
+  end
+
+  defp attach_test_completion(event, _node, %{test_completion_login: nil}), do: event
+
+  defp attach_test_completion(event, node, _config) do
+    with [%{"id" => id, "createdAt" => at, "actor" => %{"login" => login}}]
+         when is_binary(at) and is_binary(login) <- get_in(node, ["completion", "nodes"]),
+         true <- valid_event_id?(id),
+         {:ok, closed_at, _} <- DateTime.from_iso8601(at),
+         {:ok, status_at, _} <- DateTime.from_iso8601(event.created_at),
+         true <- DateTime.diff(status_at, closed_at, :millisecond) in 0..@max_status_event_lag_ms do
+      Map.put(event, :closed_by, login)
+    else
+      _ -> event
     end
   end
 
