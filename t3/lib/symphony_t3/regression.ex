@@ -5,10 +5,19 @@ defmodule SymphonyT3.Regression do
   """
 
   @spec verify(Path.t() | nil, map()) :: :ok | {:error, :transition_not_allowed, String.t(), map()}
-  def verify(root, %{ref: ref, status_transition: event}) do
+  def verify(root, issue) do
+    with {:ok, _identity} <- check(root, issue, false), do: :ok
+  end
+
+  @spec evidence(Path.t() | nil, map()) ::
+          {:ok, map()} | {:error, :transition_not_allowed, String.t(), map()}
+  def evidence(root, issue), do: check(root, issue, true)
+
+  defp check(root, %{ref: ref, status_transition: event}, for_wake?) do
     with true <- is_binary(root) and Path.type(root) == :absolute,
+         {:ok, manifest_bytes} <- read_file(root, "manifest.json"),
          {:ok, %{"schemaVersion" => 1, "id" => run, "candidate" => candidate} = manifest} <-
-           read_json(root, "manifest.json"),
+           Jason.decode(manifest_bytes),
          %{"commit" => sha, "dirty" => false} <- candidate,
          true <- is_binary(sha) and Regex.match?(~r/\A[0-9a-f]{40}\z/, sha),
          %{"artifact" => plan_path, "sha256" => digest} <- manifest["plan"],
@@ -19,8 +28,9 @@ defmodule SymphonyT3.Regression do
          %{"issueRef" => ^ref, "testEventId" => id, "mergedSha" => ^sha, "instanceId" => instance} <- plan,
          true <- id == event.id and text?(instance) and text?(run),
          true <- runtime_matches?(files, instance, sha, run, event),
+         true <- not for_wake? or reviewed?(manifest["review"], files),
          true <- passed?(plan["cases"], manifest["results"], Map.drop(files, [plan_path, "runtime.json"])) do
-      :ok
+      {:ok, %{"runId" => run, "mergedSha" => sha, "instanceId" => instance, "manifestSha256" => sha256(manifest_bytes)}}
     else
       _ ->
         {:error, :transition_not_allowed,
@@ -29,10 +39,17 @@ defmodule SymphonyT3.Regression do
     end
   end
 
+  defp reviewed?(%{"decision" => "accepted", "reviewer" => reviewer, "artifacts" => refs}, files) do
+    text?(reviewer) and is_list(refs) and refs != [] and Enum.all?(refs, &(files[&1] == :verified))
+  end
+
+  defp reviewed?(_, _), do: false
+
   defp text?(value), do: is_binary(value) and String.trim(value) != ""
 
-  defp read_json(root, name) do
-    with {:ok, bytes} <- read_file(root, name), do: Jason.decode(bytes)
+  @spec ready_marker(Path.t()) :: {:ok, term()} | :invalid | {:error, term()}
+  def ready_marker(root) do
+    with {:ok, bytes} <- read_file(root, "ready.json"), do: Jason.decode(bytes)
   end
 
   defp read_file(root, name) do

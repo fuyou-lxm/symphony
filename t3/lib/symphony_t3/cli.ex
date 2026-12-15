@@ -8,6 +8,7 @@ defmodule SymphonyT3.CLI do
   alias SymphonyT3.GitHubProject
   alias SymphonyT3.MergePreflight
   alias SymphonyT3.Plan
+  alias SymphonyT3.QAHandoff
 
   @default_workflow "WORKFLOW.md"
 
@@ -122,11 +123,9 @@ defmodule SymphonyT3.CLI do
 
   defp parse_command(["issues", "get", ref]), do: {:ok, {:issues_get, ref}}
 
-  defp parse_command(["plan" | flag_args]) do
-    with {:ok, threads_path} <- parse_plan_flags(flag_args) do
-      {:ok, {:plan, threads_path}}
-    end
-  end
+  defp parse_command(["qa", "inventory"]), do: {:ok, :qa_inventory}
+  defp parse_command(["qa", "claim", id | flags]), do: parse_plan_flags(flags, id)
+  defp parse_command(["plan" | flags]), do: parse_plan_flags(flags, nil)
 
   defp parse_command(["prompt", ref | flag_args]) do
     with {:ok, prompt_opts} <- parse_prompt_flags(flag_args) do
@@ -166,7 +165,9 @@ defmodule SymphonyT3.CLI do
          "merge preflight <repo> <source-sha> <target-sha>",
          "issues list [--status S1,S2] [--open | --all]",
          "issues get <ref>",
-         "plan --threads <path|->",
+         "plan --threads <path|-> [--qa-inbox <dir>]",
+         "qa inventory",
+         "qa claim <claim-id> --threads <path|-> --qa-inbox <dir>",
          "prompt <ref> [--attempt N]",
          "issue create --title <title> (--body <text> | --body-file <path|->) --status <state> [--label <name>] [--assignee <login>]",
          "issue enroll <ref> --status <state>",
@@ -206,7 +207,9 @@ defmodule SymphonyT3.CLI do
 
   defp execute_command({:issues_get, ref}, config, _workflow_path), do: GitHubProject.get_issue(config, ref)
 
-  defp execute_command({:plan, threads_path}, config, workflow_path) do
+  defp execute_command(:qa_inventory, config, _workflow_path), do: QAHandoff.inventory(config)
+
+  defp execute_command({:plan, threads_path, inbox, claim}, config, workflow_path) do
     with {:ok, raw_threads} <- read_threads_json(threads_path),
          {:ok, %{threads: threads, unavailable_workers: unavailable_workers}} <-
            Plan.parse_snapshot(raw_threads, config),
@@ -217,10 +220,20 @@ defmodule SymphonyT3.CLI do
              into: MapSet.new(),
              do: thread.issue_ref
            ),
-         {:ok, issues} <- GitHubProject.list_issues(config, open_only: false, managed_refs: managed_refs),
-         plan = Plan.compute(issues, threads, config, unavailable_workers: unavailable_workers),
-         {:ok, rendered_prompts} <- render_dispatch_prompts(plan.actions, issues) do
-      {:ok, Plan.attach_tool_calls(plan, rendered_prompts, config, workflow_path: workflow_path)}
+         {:ok, issues} <-
+           GitHubProject.list_issues(config,
+             open_only: false,
+             managed_refs: managed_refs,
+             test_events: not is_nil(inbox)
+           ),
+         {:ok, ready} <- QAHandoff.observe(config, issues, inbox, raw_threads) do
+      plan = Plan.compute(issues, threads, config, unavailable_workers: unavailable_workers, qa_ready: ready)
+
+      if claim do
+        QAHandoff.claim(plan, claim, inbox, config, workflow_path)
+      else
+        attach_tools(plan, issues, config, workflow_path)
+      end
     end
   end
 
@@ -261,6 +274,12 @@ defmodule SymphonyT3.CLI do
         {:error, _, _, _} = err -> {:halt, err}
       end
     end)
+  end
+
+  defp attach_tools(plan, issues, config, workflow_path) do
+    with {:ok, rendered_prompts} <- render_dispatch_prompts(plan.actions, issues) do
+      {:ok, Plan.attach_tool_calls(plan, rendered_prompts, config, workflow_path: workflow_path)}
+    end
   end
 
   defp parse_issues_list_flags(args) do
@@ -304,16 +323,15 @@ defmodule SymphonyT3.CLI do
     end
   end
 
-  defp parse_plan_flags(args) do
-    case OptionParser.parse(args, strict: [threads: :keep]) do
-      {opts, [], []} ->
-        case Keyword.get_values(opts, :threads) do
-          [path] -> validate_non_empty_flag(path, "--threads")
-          _ -> {:error, :usage, "Usage: plan --threads <path|->", %{}}
-        end
-
-      _ ->
-        {:error, :usage, "Usage: plan --threads <path|->", %{}}
+  defp parse_plan_flags(args, claim) do
+    with {opts, [], []} <- OptionParser.parse(args, strict: [threads: :keep, qa_inbox: :keep]),
+         [path] <- Keyword.get_values(opts, :threads),
+         {:ok, path} <- validate_non_empty_flag(path, "--threads"),
+         dirs = Keyword.get_values(opts, :qa_inbox),
+         true <- length(dirs) == 1 or (dirs == [] and is_nil(claim)) do
+      {:ok, {:plan, path, opts[:qa_inbox], claim}}
+    else
+      _ -> {:error, :usage, "Specify --threads <path|-> once and --qa-inbox <dir> for QA claims", %{}}
     end
   end
 

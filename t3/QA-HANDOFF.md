@@ -1,0 +1,58 @@
+# Test 回归就绪后唤醒原 Lead
+
+适用范围为明确启用 QA 的工作流。GitHub Project 保留状态，KOMP 提供归档，ming 的单一编排器负责调度，原 Lead 负责交接。此功能需要为编排器显式传入 `--qa-inbox`。只升级程序不会改变日常巡检。
+
+## KOMP 发布约定
+
+1. 原 Lead 在回归开始前冻结完整 Issue、当前 Project 的 `Merging → Test` 事件、已合并 SHA、指定实例和必测范围。保存原 Lead 的 worker 与 thread ID。后续 master、单项指标和失败归因标签均不能替代冻结记录。
+2. Verifier 核对实际部署、真实业务、上下游构建、完整结果和清理。沿用 [归档要求](README.md#真实环境回归证据)，运行 KOMP 的 `check-evidence-archive.mjs <绝对路径> --require-pass`。清单的 `review.decision` 须为 `accepted`，并有 reviewer 和可核验的评审附件。这里的评审只针对证据。测试团队随后在 QA 独立验收。
+3. 为 ming 的唯一控制目录准备一个完整的归档子目录。若原 Lead 在 kang，先把相同归档交付到 kang 并核验，再把可供检查的完整副本交给 ming。只传路径、摘要、Jenkins 链接或聊天消息均不足以触发。子目录应使用规范绝对路径，目录权限 0700，文件 0600。运行 ID、实例和线程标识使用字母数字及 `_:.%=-`，路径段使用字母数字及 `_.+-`。
+4. 在同一文件系统的隐藏暂存目录完成写入和校验。最后添加下列 `ready.json`，再把目录原子改名为控制目录下的可见直接子目录。封存后不可覆写。标记不列入清单，`manifestSha256` 是原始 `manifest.json` 文件字节的小写 SHA-256。保留原始凭据在受保护的执行环境中，归档只收脱敏证据。
+
+以下为虚构示例。实际字段须取自本轮观测。
+
+```json
+{
+  "schemaVersion": 1,
+  "projectId": "PVT_example",
+  "issueRef": "Acme/PowerAgent#248",
+  "testEventId": "PVTISC_example",
+  "runId": "run-248-01",
+  "mergedSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "instanceId": "stage-a",
+  "manifestSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "worker": "kang",
+  "threadId": "mcp:launch:original",
+  "workerArchive": "/private/qa/run-248-01"
+}
+```
+
+`projectId` 对应 GitHub Project 节点。线程快照的 `projectId` 对应该 worker 的 T3 项目。ming 本地使用实际归档目录，省略 `workerArchive`。远端必须提供原机可读的绝对路径，原 Lead 须复算摘要。单 worker 未设置 workers 时使用 `default`。
+
+## 编排器与原 Lead
+
+```bash
+symphony-t3 --workflow "$wf" plan --threads - --qa-inbox "$inbox" < "$snapshot"
+# 仅在正式执行且取到新快照后，才可领取本次唤醒
+symphony-t3 --workflow "$wf" qa claim "$claim_id" --threads - --qa-inbox "$inbox" < "$fresh_snapshot"
+```
+
+- 只在 ming 执行。按随包编排 skill 读取所有分页、原生绑定和启动标记。多机快照外层增加 `"observedWorkers":["ming","kang"]`，只列读全的 worker。任一机器不可达、缺页或归属不唯一时不唤醒。不要同时在 kang 启用第二套控制目录。
+- 按原 Lead 的机器扣一个普通槽位，排在 Rework 后、Todo 前。原 Lead 在忙、等待输入、存在未完成请求或后台任务时不发消息，不抢占、不改派。Test 不使用全局 Merging 通道。
+- `plan` 只读。每个 `qa_ready` 候选的 `tool_calls` 为空。执行时重新观察全量快照，用原 `claim_id` 调用 `qa claim`。该命令重新计算计划、复核单条 Project 事件并排他创建一次尝试记录，成功后只返回一条给原 Lead 的 `t3_thread_send`。立即复读空闲状态，若有变化则停止并对账。T3 没有原子式的仅空闲发送，最后一次读取与发送之间仍可能发生状态变化。不得在已知忙碌时排队或插话。
+- 请求 ID 绑定 Project、Issue、Test 事件、run ID。同一归档复制多份只产生一个候选。不同结果冲突时报告 `qa_ambiguous_evidence`。变更版本、附件或必测项无法通过校验。不能把手工编辑的标记作为可信执行证明。
+- 单个控制目录通过 `.qa-attempt-<周期摘要>` 跨进程排他，整轮 Test 最多自动领取一次。保留记录和原归档。回执不明或已领取仍停留在 Test 时报告 `qa_outcome_pending`，先对照原线程中的 `SYMPHONY_T3_QA_V1` 请求 ID、执行回执、Project 事件和归档。禁止删除凭据、替换事件 ID 或自动重发。领取后尚未发送即中断也按此处理。若确认未送达，由负责人单独裁定恢复。不同目录间无分布式互斥。
+- 原 Lead 对照 Workpad、真实运行实例、合并 SHA、完整必测范围和原始附件，执行 [Test → QA 交接](README.md#可选的独立-qa-验收)，读回新的 QA 事件。交接存疑时保留 Test 并报告。已确认的失败沿用现有返修流程。编排器不写看板，研发不操作 Done 或关单。
+
+## 只读盘点与旧单
+
+`symphony-t3 --workflow "$wf" qa inventory` 只读取开放的 Test 单，不读取归档，不领取、不发消息。返回各类数量和每单的完整引用、原事件 ID、前态及状态更新时间。
+
+| classification | 处理 |
+| --- | --- |
+| `from_merging` | 有可验证的当前事件。仍须取得本轮完整真实回归证据。 |
+| `missing_previous` | 事件存在但前态为空，保留 Test。 |
+| `other_source` | 例如从 In Review 直接进入，保留 Test。 |
+| `unverified_event` | 未查到可信当前事件，或存在冲突、歧义。先复查单条时间线。 |
+
+后面三类逐单核对 Project、历史记录、实际合并提交、Workpad、原 Lead 和部署情况。若无法恢复可信事件，须单独取得该单重新交测的授权，由负责人按受控流程重新核验合并并产生真实的新 Test 周期。重新冻结计划、部署核验和执行回归。禁止伪造事件、将旧报告绑定新周期、批量挪列或直接关闭。

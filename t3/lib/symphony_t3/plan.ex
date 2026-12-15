@@ -6,6 +6,7 @@ defmodule SymphonyT3.Plan do
 
   alias SymphonyT3.Config
   alias SymphonyT3.IssueRef
+  alias SymphonyT3.QAHandoff
 
   @status_map %{
     "running" => "running",
@@ -32,6 +33,7 @@ defmodule SymphonyT3.Plan do
           required(:issue_ref) => String.t(),
           required(:managed) => boolean(),
           optional(:worker) => String.t(),
+          optional(:qa_idle) => true,
           optional(:updated_at) => DateTime.t() | nil,
           optional(:last_merging_wake_at) => DateTime.t() | nil,
           optional(:repair) => :link | :rename,
@@ -143,6 +145,16 @@ defmodule SymphonyT3.Plan do
     {resume_actions, slots_after_resume, skipped_resume} =
       build_resume_actions(sorted_issues, owned_by_ref, config, initial_slots, unavailable_set)
 
+    {qa_actions, after_qa, skipped_qa} =
+      build_qa_actions(
+        sorted_issues,
+        owned_by_ref,
+        config,
+        slots_after_resume,
+        unavailable_set,
+        Keyword.get(opts, :qa_ready, %{})
+      )
+
     {dispatch_actions, final_slots, skipped_dispatch} =
       build_dispatch_actions(
         sorted_issues,
@@ -150,7 +162,7 @@ defmodule SymphonyT3.Plan do
         archived_counts,
         config,
         workers,
-        slots_after_resume,
+        after_qa,
         unavailable_set
       )
 
@@ -158,7 +170,8 @@ defmodule SymphonyT3.Plan do
 
     actions =
       repair_actions ++
-        release_actions ++ repair_reports ++ report_actions ++ merging_actions ++ resume_actions ++ dispatch_actions
+        release_actions ++
+        repair_reports ++ report_actions ++ merging_actions ++ resume_actions ++ qa_actions ++ dispatch_actions
 
     summary =
       build_summary(
@@ -174,8 +187,9 @@ defmodule SymphonyT3.Plan do
           resumed: length(resume_actions) + Enum.count(merging_actions, &(&1.action == "resume")),
           released: length(release_actions),
           reported:
-            length(report_actions) + length(repair_reports) + Enum.count(merging_actions, &(&1.action == "report")),
-          skipped_capacity: skipped_resume + skipped_dispatch
+            length(report_actions) + length(repair_reports) +
+              Enum.count(merging_actions ++ qa_actions, &(&1.action == "report")),
+          skipped_capacity: skipped_resume + skipped_qa + skipped_dispatch
         }
       )
 
@@ -305,11 +319,28 @@ defmodule SymphonyT3.Plan do
         Enum.map(refs, fn ref ->
           thread_record(thread_id, status, ref, updated_at, managed, repair, conflict, worker_tag)
           |> maybe_put_merging_wake(merging_wake)
+          |> maybe_put_arg(:qa_idle, qa_idle(entry, ref, worker))
         end)
 
       {:keep, threads, next_seen}
     end
   end
+
+  # A normalized "idle" may be an interrupted or cancelled run. Require
+  # positive observations from an actual thread read for a QA wake.
+  defp qa_idle(
+         %{"status" => status, "activeRunId" => nil, "pendingRequestCount" => 0, "issue_ref" => ref} = entry,
+         ref,
+         worker
+       )
+       when status in ["idle", "completed"] do
+    if entry["projectId"] == worker.t3_project_id and
+         entry["pendingBackgroundTasks"] in [nil, []] and entry["pendingQuestionRequestIds"] in [nil, []] and
+         not Enum.any?(~w(waitingForInput blockedOnThreadWait archived snoozed), &entry[&1]),
+       do: true
+  end
+
+  defp qa_idle(_, _, _), do: nil
 
   defp thread_record(thread_id, status, ref, updated_at, managed, repair, conflict, worker_tag) do
     %{thread_id: thread_id, status: status, issue_ref: ref, updated_at: updated_at, managed: managed}
@@ -1200,6 +1231,76 @@ defmodule SymphonyT3.Plan do
 
   defp parse_iso8601(_), do: nil
 
+  defp build_qa_actions(issues, owners, config, slots, unavailable, ready) do
+    candidates = Enum.filter(issues, &Map.has_key?(ready, &1.ref))
+
+    {actions, free, skipped} =
+      Enum.reduce(candidates, {[], slots, 0}, fn issue, acc ->
+        owner = Map.get(owners, issue.ref, [])
+        decision = qa_decision(issue, owner, ready[issue.ref], config, unavailable)
+        schedule_qa(decision, issue, acc)
+      end)
+
+    {Enum.reverse(actions), free, skipped}
+  end
+
+  defp qa_decision(_, _, %{reason: reason}, _, _), do: {:report, reason}
+
+  defp qa_decision(issue, [thread], ready, config, unavailable) do
+    cond do
+      not current_test?(issue, ready, config) ->
+        {:report, "qa_ineligible"}
+
+      MapSet.size(unavailable) > 0 ->
+        {:report, "qa_incomplete_pool"}
+
+      not qa_owner?(thread, ready, config) ->
+        {:report, "qa_owner_conflict"}
+
+      thread.status != "idle" or Map.get(thread, :qa_idle) != true ->
+        :wait
+
+      true ->
+        {:ready, ready}
+    end
+  end
+
+  defp qa_decision(_, _, _, _, _), do: {:report, "qa_owner_missing_or_ambiguous"}
+
+  defp current_test?(issue, ready, config) do
+    Config.qa_enabled?(config) and named_state?(issue.state, "test") and
+      previous_state?(issue, "merging") and issue.issue_state == "OPEN" and
+      issue.status_transition.id == ready.event_id and QAHandoff.eligible?(issue, config)
+  end
+
+  defp qa_owner?(thread, ready, config) do
+    thread.thread_id == ready.thread_id and thread_worker_id(thread, config) == ready.worker and
+      not conflicted?(thread) and is_nil(Map.get(thread, :repair))
+  end
+
+  defp schedule_qa(:wait, _, acc), do: acc
+
+  defp schedule_qa({:report, reason}, issue, {acc, slots, skipped}),
+    do: {[issue_report(issue, reason) | acc], slots, skipped}
+
+  defp schedule_qa({:ready, ready}, issue, {acc, slots, skipped}) do
+    if Map.fetch!(slots, ready.worker) > 0 do
+      action =
+        ready
+        |> Map.delete(:identity)
+        |> Map.merge(%{
+          action: "qa_ready",
+          issue_ref: issue.ref,
+          item_id: issue.project_item_id,
+          event: issue.status_transition
+        })
+
+      {[action | acc], Map.update!(slots, ready.worker, &(&1 - 1)), skipped}
+    else
+      {acc, slots, skipped + 1}
+    end
+  end
+
   defp build_dispatch_actions(
          sorted_issues,
          threads_by_ref,
@@ -1525,7 +1626,8 @@ defmodule SymphonyT3.Plan do
     Map.put(action, :tool_calls, [%{tool: "t3_thread_organize", arguments: organize_args}])
   end
 
-  defp attach_action_tool_calls(%{action: "report"} = action, _rendered_prompts, _config, _workflow_path) do
+  defp attach_action_tool_calls(%{action: type} = action, _rendered_prompts, _config, _workflow_path)
+       when type in ["report", "qa_ready"] do
     Map.put(action, :tool_calls, [])
   end
 
