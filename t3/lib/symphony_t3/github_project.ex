@@ -7,6 +7,7 @@ defmodule SymphonyT3.GitHubProject do
   alias SymphonyT3.Config
   alias SymphonyT3.Core
   alias SymphonyT3.IssueRef
+  alias SymphonyT3.Regression
 
   @max_status_event_lag_ms 15_000
   @status_timeline_batch_size 25
@@ -352,17 +353,23 @@ defmodule SymphonyT3.GitHubProject do
 
   @spec set_status(Config.t(), String.t(), String.t(), String.t()) :: {:ok, map()} | error_tuple()
   @spec set_status(Config.t(), String.t(), String.t(), String.t(), String.t() | nil) :: {:ok, map()} | error_tuple()
-  def set_status(%Config{} = config, raw_ref, from, to, event \\ nil)
+  @spec set_status(Config.t(), String.t(), String.t(), String.t(), String.t() | nil, Path.t() | nil) ::
+          {:ok, map()} | error_tuple()
+  def set_status(%Config{} = config, raw_ref, from, to, event \\ nil, archive \\ nil)
       when is_binary(raw_ref) and is_binary(from) and is_binary(to) do
     with {:ok, canonical_from, canonical_to} <- validate_transition_states(config, from, to),
-         :ok <- validate_qa_move(config, canonical_from, canonical_to, event),
+         :ok <- validate_qa_move(config, canonical_from, canonical_to, event, archive),
          {:ok, parsed} <- parse_issue_ref(raw_ref, config),
          {:ok, token} <- fetch_token(config),
          :ok <- authorize_qa_rework(config, token, canonical_from, canonical_to),
          {:ok, field} <- resolve_status_field(config, token),
          {:ok, issue} <- fetch_single_project_issue(config, token, parsed, field),
          :ok <- ensure_issue_open(issue),
-         :ok <- check_handoff_event(issue, canonical_from, canonical_to, event) do
+         :ok <- check_handoff_event(issue, canonical_from, canonical_to, event),
+         :ok <-
+           check_regression(config, issue, canonical_from, canonical_to, archive, fn ->
+             fetch_single_project_issue(config, token, parsed, field)
+           end) do
       apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to)
     end
   end
@@ -876,10 +883,35 @@ defmodule SymphonyT3.GitHubProject do
     end
   end
 
-  defp validate_qa_move(config, from, to, event) do
+  defp check_regression(config, issue, from, to, archive, refresh) do
+    if regression_move?(config, {String.downcase(from), String.downcase(to)}) and same_name?(issue.state, from) do
+      # Large archives may take time to hash. Recheck the source cycle before writing.
+      with :ok <- Regression.verify(archive, issue),
+           {:ok, current} <- refresh.(),
+           :ok <- ensure_issue_open(current) do
+        confirm_test_cycle(issue, current)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp confirm_test_cycle(issue, current) do
+    if current.project_item_id == issue.project_item_id and current.state == issue.state and
+         current.status_transition == issue.status_transition do
+      :ok
+    else
+      handoff_conflict(current)
+    end
+  end
+
+  defp validate_qa_move(config, from, to, event, archive) do
     move = {String.downcase(from), String.downcase(to)}
 
     cond do
+      invalid_archive_flag?(config, move, archive) ->
+        {:error, :usage, "--regression-archive applies only to Test -> QA", %{}}
+
       Config.qa_enabled?(config) and move in [{"test", "qa"}, {"qa", "rework"}] ->
         if valid_event_id?(event) do
           :ok
@@ -899,6 +931,9 @@ defmodule SymphonyT3.GitHubProject do
         :ok
     end
   end
+
+  defp regression_move?(config, move), do: Config.qa_enabled?(config) and move == {"test", "qa"}
+  defp invalid_archive_flag?(config, move, archive), do: not is_nil(archive) and not regression_move?(config, move)
 
   defp restricted_qa_move?({same, same}), do: false
   defp restricted_qa_move?({"test", target}), do: target != "rework"

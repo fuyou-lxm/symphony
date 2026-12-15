@@ -147,8 +147,8 @@ defmodule SymphonyT3.CLI do
   end
 
   defp parse_command(["issue", "status", ref | flag_args]) do
-    with {:ok, {from, to, event}} <- parse_status_flags(flag_args) do
-      {:ok, {:issue_status, ref, from, to, event}}
+    with {:ok, {from, to, event, archive}} <- parse_status_flags(flag_args) do
+      {:ok, {:issue_status, ref, from, to, event, archive}}
     end
   end
 
@@ -170,7 +170,7 @@ defmodule SymphonyT3.CLI do
          "prompt <ref> [--attempt N]",
          "issue create --title <title> (--body <text> | --body-file <path|->) --status <state> [--label <name>] [--assignee <login>]",
          "issue enroll <ref> --status <state>",
-         "issue status <ref> --from <state> --to <state> [--from-event <id>]"
+         "issue status <ref> --from <state> --to <state> [--from-event <id>] [--regression-archive <dir>]"
        ]
      }}
   end
@@ -244,8 +244,8 @@ defmodule SymphonyT3.CLI do
     end
   end
 
-  defp execute_command({:issue_status, ref, from, to, event}, config, _workflow_path) do
-    GitHubProject.set_status(config, ref, from, to, event)
+  defp execute_command({:issue_status, ref, from, to, event, archive}, config, _workflow_path) do
+    GitHubProject.set_status(config, ref, from, to, event, archive)
   end
 
   defp render_dispatch_prompts(actions, issues) do
@@ -499,21 +499,30 @@ defmodule SymphonyT3.CLI do
   end
 
   defp parse_status_flags(args) do
-    with {opts, [], []} <- OptionParser.parse(args, strict: [from: :keep, to: :keep, from_event: :keep]),
+    flags = [from: :keep, to: :keep, from_event: :keep, regression_archive: :keep]
+
+    with {opts, [], []} <- OptionParser.parse(args, strict: flags),
          [raw_from] <- Keyword.get_values(opts, :from),
          [raw_to] <- Keyword.get_values(opts, :to),
          {:ok, from} <- validate_non_empty_flag(raw_from, "--from"),
          {:ok, to} <- validate_non_empty_flag(raw_to, "--to"),
-         {:ok, event} <- optional_event(Keyword.get_values(opts, :from_event)) do
-      {:ok, {from, to, event}}
+         {:ok, event} <- optional_flag(opts, :from_event),
+         {:ok, archive} <- optional_flag(opts, :regression_archive) do
+      {:ok, {from, to, event, archive}}
     else
-      _ -> {:error, :usage, "Usage: issue status <ref> --from <state> --to <state> [--from-event <id>]", %{}}
+      _ ->
+        {:error, :usage,
+         "Usage: issue status <ref> --from <state> --to <state> [--from-event <id>] [--regression-archive <dir>]", %{}}
     end
   end
 
-  defp optional_event([]), do: {:ok, nil}
-  defp optional_event([id]), do: validate_non_empty_flag(id, "--from-event")
-  defp optional_event(_), do: :error
+  defp optional_flag(opts, key) do
+    case Keyword.get_values(opts, key) do
+      [] -> {:ok, nil}
+      [value] -> validate_non_empty_flag(value, Atom.to_string(key))
+      _ -> :error
+    end
+  end
 
   defp validate_non_empty_flag(value, flag_name) do
     trimmed = String.trim(value)

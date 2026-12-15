@@ -1548,7 +1548,7 @@ defmodule SymphonyT3.Plan do
       cli_note <> "\n"
   end
 
-  defp build_resume_message(%{phase: "merging"} = action, _config, workflow_path, worker) do
+  defp build_resume_message(%{phase: "merging"} = action, config, workflow_path, worker) do
     cli_prefix = worker_cli_prefix(worker, workflow_path)
 
     """
@@ -1562,6 +1562,7 @@ defmodule SymphonyT3.Plan do
     Use this worker's Symphony CLI for status updates: #{cli_prefix}
     Only a verified merge advances Merging to Test through the Symphony CLI. Changed source, conflicts or failed checks return to In Review as the contract requires; human-requested rework uses the Project board. Never advance to Done or close the issue.
     If authorization, candidate binding, guard evidence or outcome cannot be verified, keep Merging and report the blocker for reconciliation.
+    #{regression_handoff(config, worker.workflow_path || workflow_path)}
     """
     |> String.trim()
   end
@@ -1579,6 +1580,19 @@ defmodule SymphonyT3.Plan do
     #{String.trim_trailing(instructions)}
     """
     |> String.trim()
+  end
+
+  defp regression_handoff(config, path) do
+    if Config.qa_enabled?(config) do
+      """
+      After entering Test, read the current QA handoff in #{path}. Save the Test event ID before regression.
+      Stay in Test until all required business paths pass on the real environment running the verified merge.
+      Local checks, fixtures, CI builds, login or health checks alone cannot advance Test to QA.
+      Use --from-event and --regression-archive with the verifier's evidence. Never manufacture evidence.
+      """
+    else
+      ""
+    end
   end
 
   defp rework_delivery(config, action, cli_prefix, in_progress_state) do

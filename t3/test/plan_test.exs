@@ -2267,6 +2267,15 @@ defmodule SymphonyT3.PlanTest do
     active = [merge_owner(1, %{status: "running"}), merge_owner(2)]
     assert [%{phase: "merging", thread_id: "lead-2"}] = Plan.compute([item, next], active, config).actions
 
+    plan =
+      Plan.compute([item, next], active, config)
+      |> Plan.attach_tool_calls(%{}, config, workflow_path: "/current/WORKFLOW.md")
+
+    assert [%{tool_calls: [wake]}] = plan.actions
+    assert wake.arguments["message"] =~ "/current/WORKFLOW.md"
+    assert wake.arguments["message"] =~ "real environment"
+    assert wake.arguments["message"] =~ "--regression-archive"
+
     for bad <- [nil, %{previous_status: "Merging"}, %{previous_status: "Todo"}] do
       plan = Plan.compute([%{item | status_transition: bad}, next], active, config)
       assert [%{reason: "qa_handoff_unverified"}, %{reason: "merging_hold_activity_pending"}] = plan.actions

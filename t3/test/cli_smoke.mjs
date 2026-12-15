@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -1051,10 +1052,26 @@ Work on {{ issue.identifier }}
   };
   recordEvent('Merging', 'test-1');
   issuesState.set(80, qa);
-  const change = (from, to, id) => runCli(['--workflow', qaPath, 'issue', 'status', 'Acme/PowerAgent#80',
-    '--from', from, '--to', to, '--from-event', id]);
+  const change = (from, to, id, ...extra) => runCli(['--workflow', qaPath, 'issue', 'status', 'Acme/PowerAgent#80',
+    '--from', from, '--to', to, '--from-event', id, ...extra]);
   assert.equal((await change('Test', 'QA', 'test-0')).code, 3);
-  assert.equal((await change('Test', 'QA', 'test-1')).body.data.changed, true);
+  assert.equal((await change('Test', 'QA', 'test-1')).code, 5);
+  const mergedSha = 'a'.repeat(40);
+  const plan = { schemaVersion: 1, issueRef: 'Acme/PowerAgent#80', testEventId: 'test-1', mergedSha,
+    instanceId: 'staging', cases: [{ id: 'send', required: true, level: 'business' }] };
+  const runtime = { environment: 'real', testEventId: 'test-1', outcome: 'PASS', instanceId: 'staging', deployedSha: mergedSha, runId: 'run-1',
+    startedAt: '2026-12-09T12:00:01Z', finishedAt: '2026-12-09T12:03:02Z' };
+  const artifacts = [];
+  for (const [path, value] of [['plan.json', plan], ['runtime.json', runtime], ['send.json', { delivered: true }]]) {
+    const content = JSON.stringify(value);
+    await writeFile(join(dir, path), content);
+    artifacts.push({ path, bytes: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex') });
+  }
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, id: 'run-1',
+    candidate: { commit: mergedSha, dirty: false }, artifacts, plan: { artifact: 'plan.json', sha256: artifacts[0].sha256 },
+    results: [{ id: 'send', level: 'business', artifacts: ['send.json'], status: 'passed' }] }));
+  assert.equal(mutationsCount, beforeMergingWrites);
+  assert.equal((await change('Test', 'QA', 'test-1', '--regression-archive', dir)).body.data.changed, true);
   recordEvent('Test', 'qa-1');
   assert.equal((await change('QA', 'Rework', 'qa-0')).code, 3);
   assert.equal((await change('QA', 'Rework', 'qa-1')).body.data.changed, true);

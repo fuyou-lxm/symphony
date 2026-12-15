@@ -125,7 +125,7 @@ symphony-t3 [--workflow PATH] plan --threads <path|->
 symphony-t3 [--workflow PATH] prompt <owner/repo#number> [--attempt N]
 symphony-t3 [--workflow PATH] issue create --title <title> (--body <text> | --body-file <path|->) --status <state> [--label <name>] [--assignee <login>]
 symphony-t3 [--workflow PATH] issue enroll <owner/repo#number> --status <state>
-symphony-t3 [--workflow PATH] issue status <owner/repo#number> --from <S> --to <T>
+symphony-t3 [--workflow PATH] issue status <owner/repo#number> --from <S> --to <T> [--from-event <id>] [--regression-archive <dir>]
 ```
 
 ### 可选 Merging 流程
@@ -146,7 +146,7 @@ PowerAgent 基础模板使用 `Backlog / Todo / In Progress / In Review / Mergin
 
 ### 可选的独立 QA 验收
 
-PowerAgent 启用 `Merging` 后，可将 `QA` 加入 `hold`，把研发回归和独立验收分开。以下是工作流片段。保留原有仓库、Project、人员和 worker 配置。上线前先在看板添加 `QA`，为研发回归指定唯一写入方，确认验收任务能消费对应版本，再同步各机器的配置并运行 `doctor`。存量 `Test` 逐单核对，无合并事件或无回归证据时不自动迁移。
+PowerAgent 启用 `Merging` 后，可将 `QA` 加入 `hold`。`Test` 等待合并版本的真实环境业务回归，全部必测项通过后才交给独立 QA 验收。仅有本地测试、模拟环境、构建、部署成功、登录或健康检查时保持 `Test`。上线前先在看板添加 `QA`，指定唯一交接写入方，确认验收任务能消费对应版本，再同步各机器的配置并运行 `doctor`。存量 `Test` 逐单核对，无合并事件或无回归证据时不自动迁移。
 
 ```yaml
 t3:
@@ -164,7 +164,7 @@ t3:
 | 阶段 | 唯一写入方与要求 |
 | --- | --- |
 | `Merging → Test` | 原 Lead 核验实际合并提交，登记回归范围和版本。 |
-| `Test → QA` | 本轮指定的研发回归执行方确认必测项全部通过，保留研发负责人。已有受控 `Test → Rework` 路径继续有效。 |
+| `Test → QA` | 原 Lead 核对 Verifier 在指定真实环境执行的业务回归记录，确认运行版本与合并 SHA 一致、必测项全部通过，保留研发负责人。已有受控 `Test → Rework` 路径继续有效。 |
 | `QA → Rework` | QA 任务确认失败归因于当前交付，记录脱敏证据。CLI 使用当前令牌查询 GitHub `viewer.login`，未配置或身份不符时拒绝。 |
 | `QA → Done` | 外部验收系统核对本轮全部证据，按完成关闭并回读 Issue 和看板。普通 CLI 禁止写入 Done，也不会关单。 |
 | `BLOCKED`、`NOT_RUN` 或无法归因 | 保持当前阶段，只记录原因。 |
@@ -172,13 +172,23 @@ t3:
 开始测试时用 `issues get <ref>` 读取并保存 `data.status_transition.id`。此 ID 必须来自当次测试开始前的快照。研发回归保存进入 Test 的事件，独立验收保存进入 QA 的新事件。任务结束后不得用新读出的事件 ID 替换旧值重试。
 
 ```bash
-# 研发回归通过
-symphony-t3 issue status "$ref" --from Test --to QA --from-event "$test_event"
+# Verifier 在真实环境回归通过后，由原 Lead 交接，使用本轮归档的绝对路径
+symphony-t3 issue status "$ref" --from Test --to QA --from-event "$test_event" --regression-archive "$archive"
 # 独立验收发现本次交付的缺陷
 symphony-t3 issue status "$ref" --from QA --to Rework --from-event "$qa_event"
 ```
 
 CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈旧、缺失或歧义时停止。已在目标状态的 `changed=false` 只表明无需写入，不能证明本次任务成功流转。读写回读不提供原子比较交换。验收方必须串行提交同一 Issue 的结果，绑定完整 Issue、合并 SHA、实际测试版本、事件 ID、运行 ID 和证据链接。凭据与受信工作流由执行方隔离，CLI 检查无法约束直接修改看板的其他客户端。
+
+#### 真实环境回归证据
+
+沿用 KOMP 的 `docs/testing/evidence-traceability.md` 归档，Verifier 在测试前冻结计划，运行时保存实际部署回读和脱敏业务附件。启用 QA 的 Lead 需同时更新交接指令，禁止用本地报告代填。交接命令检查以下字段。
+
+- `manifest.json` 的 `schemaVersion` 为 1，`id` 为运行 ID，`candidate.dirty` 为 false。将计划、`runtime.json` 和业务证据登记在 `artifacts`，包含相对路径 `path`、字节数 `bytes` 和小写 `sha256`。不允许链接、越界或重复路径。
+- `plan.artifact` 及 `plan.sha256` 指向冻结计划。计划除原有 `schemaVersion: 1` 和 `cases` 外，记录 `issueRef`、`testEventId`、`mergedSha` 和目标 `instanceId`。至少有一个必测的 `business` 或 `browser` 业务场景。清单 `results` 必须逐项匹配计划的 ID 和证据层级，所有必测项均为 `passed`，并引用实际观察附件。
+- 归档根目录的 `runtime.json` 记录 `environment: "real"`、`outcome: "PASS"`、`instanceId`、`testEventId`、`runId`、`deployedSha`、`startedAt`、`finishedAt`。实际运行 SHA 应与已核验的合并 SHA 和候选 commit 一致。时间为带时区的 ISO 8601，执行不能早于本轮进入 Test。
+
+证据缺失或不匹配时，交接命令退出 5 并保留 Test。CLI 校验归档的关联和完整性，真实环境观察由受信 Verifier 提供。Lead 仍需对照实际合并记录、部署回执和业务断言，禁止补造或改写报告。业务回归通过只允许移交 QA，正式验收和关单由外部验收方负责。
 
 `plan` 只读取状态和事件，不执行验收。QA 空闲时释放开发槽位，保留原会话。正常归档要求同时读到 `Done`、`CLOSED`、`COMPLETED` 和最近的 `QA → Done` 事件。非终态的 `NOT_PLANNED` / `DUPLICATE` 关闭按取消归档。异常时按下表对账。
 
