@@ -2283,6 +2283,33 @@ defmodule SymphonyT3.PlanTest do
     end
   end
 
+  test "trusted regression can finish Test while ordinary completions require QA" do
+    config = %{qa_config() | test_completion_login: "QA-Bot"}
+
+    closed = %{
+      issue(1, "Done", issue_state: "CLOSED", status_transition: %{previous_status: "Test", closed_by: "qa-bot"})
+      | state_reason: "COMPLETED"
+    }
+
+    run = [merge_owner(1)]
+    assert [%{action: "release"}] = Plan.compute([closed], run, config).actions
+    assert [%{reason: "qa_closure_mismatch"}] = Plan.compute([closed], run, qa_config()).actions
+
+    for bad <- [
+          %{closed | issue_state: "OPEN"},
+          %{closed | state_reason: "NOT_PLANNED"},
+          %{closed | state: "QA"},
+          %{closed | status_transition: %{previous_status: "Merging", closed_by: "qa-bot"}},
+          %{closed | status_transition: %{previous_status: "Test", closed_by: "developer"}},
+          %{closed | status_transition: %{previous_status: "Test"}}
+        ] do
+      refute Enum.any?(Plan.compute([bad], run, config).actions, &(&1.action == "release"))
+    end
+
+    qa = %{closed | status_transition: %{previous_status: "QA"}}
+    assert [%{action: "release"}] = Plan.compute([qa], run, config).actions
+  end
+
   test "QA release needs a consistent close, with distinct cancellation handling" do
     config = qa_config()
 

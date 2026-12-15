@@ -72,3 +72,16 @@ symphony-t3 --workflow "$wf" qa claim "$claim_id" --threads - --qa-inbox "$inbox
 | `unverified_event` | 未查到可信当前事件，或存在冲突、歧义。先复查单条时间线。 |
 
 后面三类逐单核对 Project、历史记录、实际合并提交、Workpad、原 Lead 和部署情况。若无法恢复可信事件，须单独取得该单重新交测的授权，由负责人按受控流程重新核验合并并产生真实的新 Test 周期。重新冻结计划、部署核验和执行回归。禁止伪造事件、将旧报告绑定新周期、批量挪列或直接关闭。
+
+## 已授权外部回归的直接完成
+
+受信工作流可用下列独立选项授权外部回归账号。普通研发交接仍沿用上文的 Test → QA。
+
+```yaml
+t3:
+  test_completion_login: xxh890324
+```
+
+仅在本轮真实回归全部通过且有权收口时，由该外部脚本按完成关闭 Issue。GitHub Project 将 Test 同步为 Done 后，Symphony 用最新 ClosedEvent 的账号与时间核对并归档原会话。关闭事件须位于当前状态事件前 15 秒内，关闭原因必须为 COMPLETED。失败、未执行或证据存疑不能关闭。脚本保存验收证据，Symphony 不从评论中的 PASS 文字推断结论。
+
+该选项信任 GitHub 账号，无法区分同账号下的不同程序。其他账号、非 Test 来源或缺失关闭事件继续对账。QA → Done 的现有路径保留，开发 CLI 的 Done 禁写保持生效。对已获该例外授权的历史关单可只读核对原事件，不补写 QA、不重开或再次关闭。

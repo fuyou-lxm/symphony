@@ -34,6 +34,18 @@ defmodule SymphonyT3.ConfigTest do
     assert {:error, :invalid_config, _, _} = Config.from_workflow(put_in(enabled, ["t3", "states", "hold"], ["Test"]))
   end
 
+  test "Test completion trusts only an explicit optional account" do
+    assert {:ok, %{test_completion_login: nil}} = Config.from_workflow(valid_front_matter())
+
+    assert {:ok, %{test_completion_login: "qa-bot"}} =
+             Config.from_workflow(valid_front_matter(%{"test_completion_login" => " qa-bot "}))
+
+    for bad <- ["", 42, true, ["qa-bot"]] do
+      assert {:error, :invalid_config, _, _} =
+               Config.from_workflow(valid_front_matter(%{"test_completion_login" => bad}))
+    end
+  end
+
   test "parses defaults and canonical state role lookups" do
     assert {:ok, config} = Config.from_workflow(valid_front_matter())
     assert config.repository == "Acme/PowerAgent"
