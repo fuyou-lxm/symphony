@@ -370,20 +370,34 @@ defmodule SymphonyT3.GitHubProject do
            check_regression(config, issue, canonical_from, canonical_to, archive, fn ->
              fetch_single_project_issue(config, token, parsed, field)
            end),
-         {:ok, data} <- apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to) do
-      {:ok, bind_rework_claim(data, issue, event)}
+         {:ok, data, readback} <-
+           apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to) do
+      {:ok, bind_rework_claim(data, issue, event, readback)}
     end
   end
 
-  defp bind_rework_claim(receipt, issue, event) do
+  defp bind_rework_claim(receipt, issue, event, readback) do
     if is_binary(event) and same_name?(receipt.from, "Rework") do
+      cycle = confirmed_claim(readback, issue, event)
+
       Map.merge(receipt, %{
         rework_event_id: event,
         rework_created_at: issue.status_transition.created_at,
+        claim_event_id: cycle[:id],
+        test_started_at: get_in(cycle, [:rework, :test_started_at]),
         project_item_id: issue.project_item_id
       })
     else
       receipt
+    end
+  end
+
+  defp confirmed_claim(readback, issue, event) do
+    item = issue.project_item_id
+
+    case readback do
+      %{project_item_id: ^item, status_transition: %{rework: %{id: ^event}} = cycle} -> cycle
+      _ -> nil
     end
   end
 
@@ -752,10 +766,31 @@ defmodule SymphonyT3.GitHubProject do
         status: latest["status"],
         created_at: latest["createdAt"]
       }
+      |> attach_rework_cycle(rest, config)
     else
       _ -> nil
     end
   end
+
+  # The write may succeed before GitHub exposes its timeline. Withhold the
+  # opinion in that case; a later In Progress event cannot stand in for it.
+  defp attach_rework_cycle(
+         %{previous_status: "Rework", status: "In Progress"} = current,
+         [
+           %{"previousStatus" => "Test", "status" => "Rework"} = back,
+           %{"previousStatus" => "Merging", "status" => "Test"} = test | older
+         ],
+         %{budget_shadow: true}
+       ) do
+    if valid_event_id?(back["id"]) and test["createdAt"] < back["createdAt"] and
+         Enum.all?(older, &(&1["createdAt"] < test["createdAt"])) do
+      Map.put(current, :rework, %{id: back["id"], test_started_at: test["createdAt"]})
+    else
+      current
+    end
+  end
+
+  defp attach_rework_cycle(current, _, _), do: current
 
   defp valid_event_id?(id) when is_binary(id), do: String.trim(id) != ""
   defp valid_event_id?(_), do: false
@@ -949,7 +984,7 @@ defmodule SymphonyT3.GitHubProject do
   end
 
   defp validate_rework_claim(config, from, to) do
-    if Config.qa_enabled?(config) and same_name?(from, "Rework") and
+    if config.budget_shadow and same_name?(from, "Rework") and
          match?({:ok, {:in_progress, _}}, Config.state_role(config, to)) do
       :ok
     else
@@ -1068,7 +1103,7 @@ defmodule SymphonyT3.GitHubProject do
   defp apply_or_skip_transition(config, token, parsed, field, issue, canonical_from, canonical_to) do
     cond do
       same_name?(issue.state, canonical_to) ->
-        {:ok, %{ref: issue.ref, from: canonical_from, to: canonical_to, status: issue.state, changed: false}}
+        {:ok, %{ref: issue.ref, from: canonical_from, to: canonical_to, status: issue.state, changed: false}, issue}
 
       not same_name?(issue.state, canonical_from) ->
         {:error, :state_conflict, "Issue #{issue.ref} status is #{inspect(issue.state)}, expected #{canonical_from}",
@@ -1082,8 +1117,9 @@ defmodule SymphonyT3.GitHubProject do
   defp mutate_and_verify_status(config, token, parsed, field, issue, canonical_from, canonical_to) do
     with {:ok, option} <- select_field_option(field, canonical_to),
          :ok <- execute_status_mutation(config, token, issue.project_item_id, field["id"], option["id"]),
-         {:ok, readback} <- fetch_single_project_issue(config, token, parsed, field) do
-      verify_readback(issue.ref, canonical_from, canonical_to, readback.state)
+         {:ok, readback} <- fetch_single_project_issue(config, token, parsed, field),
+         {:ok, receipt} <- verify_readback(issue.ref, canonical_from, canonical_to, readback.state) do
+      {:ok, receipt, readback}
     end
   end
 

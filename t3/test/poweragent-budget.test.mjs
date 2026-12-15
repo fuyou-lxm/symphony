@@ -15,7 +15,8 @@ function fixture() {
     leadThreadId: 'original-lead', candidateSha: 'f'.repeat(40),
     testStartedAt: '2026-12-15T07:44:43Z',
     claim: { ref, from: 'Rework', to: 'In Progress', status: 'In Progress', changed: true,
-      rework_event_id: 'return-3', project_item_id: 'PVTI_247', rework_created_at: '2026-12-15T14:41:05Z' },
+      rework_event_id: 'return-3', project_item_id: 'PVTI_247', rework_created_at: '2026-12-15T14:41:05Z',
+      claim_event_id: 'claim-3', test_started_at: '2026-12-15T07:44:43Z' },
     current: { ref, issue_state: 'OPEN', project_item_id: 'PVTI_247', state: 'In Progress',
       status_transition: { id: 'claim-3', status: 'In Progress', previous_status: 'Rework', created_at: '2026-12-15T14:43:40Z' } },
     rounds: { total: 10, phase: 0, exceptionUsed: false },
@@ -33,9 +34,12 @@ function fixture() {
 
 function opinion(input, verdict = 'EXTEND') {
   const { digest, request } = evaluate('prepare', input);
-  return { ...request.target, status: 'completed', reasoningEffort: 'high', model: 'gpt-6.3-astra',
+  return { providerInstanceId: 'codex', status: 'completed', reasoningEffort: 'high', executedModel: 'gpt-6.3-astra',
+    taskId: 'arbiter-1', childThreadId: 'independent', runtimeMode: 'approval-required', interactionMode: 'plan',
+    runCount: 1, toolCalls: 0,
     clientRequestId: request.clientRequestId,
-    reply: { digest, recommendation: verdict, rationale: 'Test one bounded change, keep the 35 FPS gate.' } };
+    reply: { digest, recommendation: verdict, rounds: verdict === 'EXTEND' ? 1 : 0, keepThresholds: true,
+      rationale: { EXTEND: 'attributable_progress', STOP: 'no_new_hypothesis', HUMAN: 'uncertain' }[verdict] } };
 }
 
 function check(mode, input, expected) {
@@ -56,6 +60,11 @@ test('one read-only research request at either cap, no model below or beyond it'
     assert.deepEqual(request.target, { providerInstanceId: 'codex', model: 'gpt-6.3-astra', options: { reasoningEffort: 'high' } });
     assert.equal(request.role, 'research');
     assert.equal(request.isolation, 'shared');
+    assert.equal(request.runtimeMode, 'approval-required');
+    assert.equal(request.interactionMode, 'plan');
+    for (const heading of ['BRIEF FOR', 'ROLE', 'GOAL', 'CONTEXT', 'DONE WHEN', 'DO NOT', 'RETURN']) {
+      assert.ok(request.task.includes(heading));
+    }
     assert.equal(request.clientRequestId, 'budget-shadow:' + key);
     assert.ok(request.task.includes(digest));
     assert.ok(request.task.includes(input.evidence.stopWhen));
@@ -135,7 +144,7 @@ test('late or uncertain claims and changed evidence cannot replay a previous opi
     check('review', input, 'STALE');
   }
   for (const change of [
-    x => delete x.response, x => x.response.model = 'gemini-4-carbon', x => x.response.status = 'failed',
+    x => delete x.response, x => x.response.executedModel = 'gemini-4-carbon', x => x.response.status = 'failed',
     x => x.response.clientRequestId = 'wrong', x => x.response.reasoningEffort = 'low',
     x => x.response.providerInstanceId = 'other', x => x.response.reply.recommendation = 'GRANT',
     x => x.response.reply.rationale = '', x => x.evidence.stopWhen = 'different',
@@ -147,6 +156,73 @@ test('late or uncertain claims and changed evidence cannot replay a previous opi
     change(input);
     check('review', input, 'HUMAN');
   }
+});
+
+test('review findings: reject recycled claims, disputed evidence and contradictory answers', () => {
+  for (const change of [
+    x => x.claimEventId = x.current.status_transition.id = 'later',
+    x => delete x.claim.claim_event_id,
+    x => x.claim.rework_created_at = 0,
+  ]) {
+    const input = fixture();
+    change(input);
+    check('prepare', input, 'STALE');
+  }
+  for (const change of [
+    x => x.workpad.body = x.workpad.body.replace('[T3 会话]', '[Builder]'),
+    x => x.workpad.body += '\n[REVIEW-DISPUTE] open',
+    x => x.failure.body += '\n' + x.failure.body,
+    x => x.failure.body += '\nFindPower 连续自动打回已熔断，保持 Test，需人工分诊。',
+    x => x.testStartedAt = 0, x => x.testStartedAt = '2026-12-15T06:00:00Z',
+    x => x.failure.created_at = '2026-12-15T09:00:00',
+    x => x.workpad.body += '\n<!-- t3-budget-shadow:v1 ' + JSON.stringify({
+      issue: x.claim.ref, key: 'e'.repeat(64), grantedRounds: 0 }) + ' -->',
+  ]) {
+    const input = fixture();
+    change(input);
+    check('prepare', input, 'HUMAN');
+  }
+  for (const change of [
+    r => delete r.taskId, r => delete r.executedModel, r => r.childThreadId = 'original-lead',
+    r => r.runtimeMode = 'full-access', r => r.reply.rounds = 5, r => r.toolCalls = 1,
+    r => r.runCount = 2, r => delete r.toolCalls,
+    r => r.reply.keepThresholds = false, r => r.reply.threshold = 25,
+    r => r.reply.rationale = 'Lower the gate to 25 FPS and take five more rounds',
+  ]) {
+    const input = fixture();
+    input.response = opinion(input);
+    change(input.response);
+    check('review', input, 'HUMAN');
+  }
+});
+
+test('prior history binds a complete decision and prevents count rollback under another SHA', () => {
+  const input = fixture();
+  input.rounds.phase = 3;
+  input.response = opinion(input);
+  const decision = check('review', input, 'EXTEND');
+  assert.match(decision.marker, /attributable_progress/);
+  delete input.response;
+  input.workpad.body += '\n' + decision.marker;
+  const changedRun = structuredClone(input);
+  changedRun.failure.body = input.failure.body.replace(input.evidence.runId, '0'.repeat(64));
+  changedRun.evidence.runId = '0'.repeat(64);
+  assert.equal(check('prepare', changedRun, 'HUMAN').reason, 'conflicting_run');
+  input.candidateSha = 'a'.repeat(40);
+  input.rounds.total = 3;
+  check('prepare', input, 'HUMAN');
+  input.rounds.total = 10;
+  input.rounds.phase = 1;
+  check('prepare', input, 'HUMAN');
+  input.rounds.phase = 3;
+  const next = decision.marker.replace(decision.key, '9'.repeat(64)).replace('f'.repeat(40), 'e'.repeat(40));
+  for (const marker of [next.replace('"total":10', '"total":9'), next.replace('"phase":3', '"phase":1')]) {
+    const reversed = structuredClone(input);
+    reversed.workpad.body += '\n' + marker;
+    assert.equal(check('prepare', reversed, 'HUMAN').reason, 'invalid_history');
+  }
+  input.workpad.body += '\n' + decision.marker;
+  check('prepare', input, 'HUMAN');
 });
 
 test('process handles bad input without leaking it and cannot apply a recommendation', () => {

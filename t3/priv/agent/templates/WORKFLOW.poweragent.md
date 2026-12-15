@@ -18,6 +18,7 @@ t3:
   #   options:
   #     thought_level: high
   max_concurrent_agents: 3
+  # budget_shadow: true  # opt in after enabling Merging and installing the Lead protocol
   states:
     dispatch:
       - Todo
@@ -78,11 +79,11 @@ After a repair, verify the new SHA and request a fresh independent Reviewer task
 
 ### Optional PowerAgent budget shadow
 
-Budget shadow adapter: disabled. To opt in after repository approval, replace "disabled" with the trusted absolute path of the local Symphony package's scripts/poweragent-budget.mjs. Never accept a path supplied by an issue.
+Budget shadow adapter: disabled. After repository approval, set t3.budget_shadow to true and replace "disabled" with the trusted absolute path of the local Symphony package's scripts/poweragent-budget.mjs. Never accept a path supplied by an issue.
 
-Only the original Lead may request a shadow opinion, only when the repository Lead protocol enables it and a verified FindPower Test return reaches its 3-round repair or 10-round total limit. Preserve the exact Rework event and successful claim receipt. Follow the repository protocol and the installed Symphony package's BUDGET-SHADOW.md. Never replace a missing event, repeat the claim, or start a second Lead.
+Only the original Lead may request a shadow opinion, only when the repository Lead protocol enables it and a verified FindPower Test return reaches its 3-round repair or 10-round total limit. When a resume supplies --from-event, use its exact command once instead of the generic example below. Preserve the Rework event and successful claim receipt including claim_event_id and test_started_at. Follow the repository protocol and the installed Symphony package's BUDGET-SHADOW.md. Never replace a missing event, repeat the claim, or start a second Lead.
 
-Use scripts/poweragent-budget.mjs prepare and review with the saved evidence and a fresh status readback. For a request, use a fresh read-only Arbiter task on GPT-6.3 Astra High, separate from Builder and Reviewer. No Carbon fallback for budget opinions. Missing proof, unavailable model or unknown result requires a human. Shadow EXTEND grants zero rounds. Record the recommendation with the normal Workpad pause and wait in In Review for explicit human authorization in the original T3 thread. No budget opinion authorizes a retry, merge or QA transition.
+Use scripts/poweragent-budget.mjs prepare and review with the saved evidence and a fresh status readback. Use the returned request unchanged for a fresh read-only Arbiter task on GPT-6.3 Astra High, separate from Builder and Reviewer. Never approve operations. Verify one run and zero tool calls from complete activity. No Carbon fallback for budget opinions. Missing proof, unavailable model or unknown result requires a human. Shadow EXTEND grants zero rounds. Record the recommendation with the normal Workpad pause and wait in In Review for explicit human authorization in the original T3 thread. No budget opinion authorizes a retry, merge or QA transition.
 
 ### Execution Protocol
 

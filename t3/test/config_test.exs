@@ -19,6 +19,21 @@ defmodule SymphonyT3.ConfigTest do
     %{"t3" => Map.merge(base, overrides)}
   end
 
+  test "budget shadow requires explicit opt-in and a verifiable Test cycle, independently of QA" do
+    base = valid_front_matter()
+    assert {:ok, %{budget_shadow: false}} = Config.from_workflow(base)
+
+    for invalid <- ["true", 1, true] do
+      assert {:error, :invalid_config, _, %{field: "t3.budget_shadow"}} =
+               Config.from_workflow(put_in(base, ["t3", "budget_shadow"], invalid))
+    end
+
+    enabled = base |> put_in(["t3", "budget_shadow"], true) |> put_in(["t3", "states", "merging"], ["Merging"])
+    assert {:ok, %{budget_shadow: true} = config} = Config.from_workflow(enabled)
+    refute Config.qa_enabled?(config)
+    assert {:error, :invalid_config, _, _} = Config.from_workflow(put_in(enabled, ["t3", "states", "hold"], ["Test"]))
+  end
+
   test "parses defaults and canonical state role lookups" do
     assert {:ok, config} = Config.from_workflow(valid_front_matter())
     assert config.repository == "Acme/PowerAgent"

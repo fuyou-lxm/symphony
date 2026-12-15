@@ -1192,7 +1192,7 @@ defmodule SymphonyT3.Plan do
   defp classify_resume_issue(issue, attached, config) do
     cond do
       not open_matching_role?(issue, config, :resume) -> :not_resume
-      Config.qa_enabled?(config) and length(attached) > 1 -> :ambiguous_owner
+      (Config.qa_enabled?(config) or config.budget_shadow) and length(attached) > 1 -> :ambiguous_owner
       rework_event(issue, config) == :invalid -> :invalid_event
       true -> classify_attached_resume_threads(issue, attached)
     end
@@ -1201,7 +1201,7 @@ defmodule SymphonyT3.Plan do
   # Only a witnessed Test return can be submitted for a budget opinion.
   # The opaque event ID is also interpolated into a shell command in the brief.
   defp rework_event(issue, config) do
-    if Config.qa_enabled?(config) and named_state?(issue.state, "rework") and previous_state?(issue, "test") do
+    if config.budget_shadow and named_state?(issue.state, "rework") and previous_state?(issue, "test") do
       id = Map.get(issue.status_transition, :id)
       if is_binary(id) and Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id), do: id, else: :invalid
     end
@@ -1702,7 +1702,7 @@ defmodule SymphonyT3.Plan do
   defp rework_claim_suffix(%{rework_event_id: id}) do
     """
      --from-event "#{id}"
-       Test -> Rework. Save this event and the claim receipt. Stop unless exit 0, changed=true and a fresh issues get confirms Rework -> In Progress.
+       Test -> Rework. Save this event and the claim receipt. Stop unless exit 0, changed=true and a fresh issues get confirms Rework -> In Progress. No opinion without a matching claim_event_id.
        At the repair or total cap follow the repository Lead budget protocol. Shadow Arbiter advice never grants rounds. Pause in In Review for human approval.
     """
     |> String.trim_trailing()
@@ -1725,7 +1725,7 @@ defmodule SymphonyT3.Plan do
   end
 
   defp rework_delivery(config, action, cli_prefix, in_progress_state) do
-    case {Config.qa_enabled?(config), config.states.hold} do
+    case {Config.qa_enabled?(config) or Map.has_key?(action, :rework_event_id), config.states.hold} do
       {true, _} ->
         """
         2. Before editing, check the current failure evidence, merged version and remaining rounds. For Test or QA returns, use a new fix branch and new PR from the current target.

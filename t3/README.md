@@ -184,7 +184,7 @@ CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈
 
 #### 返修预算仲裁（只读试运行）
 
-在启用 QA 的工作流中，观察到明确的 `Test -> Rework` 后，`plan` 将这次事件的 ID 放入 `rework_event_id`、唤醒去重键和认领命令的 `--from-event`。原 Lead 使用该命令，重复或过期认领返回 3。只有成功认领且独立回读确认的返修才能进入 [PowerAgent 预算仲裁](BUDGET-SHADOW.md)。其他来源的返修沿用已有流程。试运行不发放预算，也不会使排队、合并或 QA 提前发生。
+在显式设置 `t3.budget_shadow: true` 的 PowerAgent 工作流中，观察到明确的 `Test -> Rework` 后，`plan` 将这次事件的 ID 放入 `rework_event_id`、唤醒去重键和认领命令的 `--from-event`。原 Lead 使用该命令，重复或过期认领返回 3。只有成功认领且独立回读确认的返修才能进入 [PowerAgent 预算仲裁](BUDGET-SHADOW.md)。该开关独立于 QA，默认关闭。其他来源的返修沿用已有流程。试运行不发放预算，也不会使排队、合并或 QA 提前发生。
 
 #### 真实环境回归证据
 
