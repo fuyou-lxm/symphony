@@ -101,18 +101,21 @@ defmodule SymphonyT3.QAHandoff do
   defp candidate(inbox, root, marker, issue, config) do
     event = issue.status_transition.id
     cycle = digest([config.project_id, issue.ref, event])
+    issue = Map.put(issue, :project_id, config.project_id)
 
     with {:error, :enoent} <- File.lstat(receipt(inbox, cycle)),
-         {:ok, evidence, decision} <-
-           Regression.wake_evidence(root, Map.put(issue, :project_id, config.project_id), marker),
+         {:ok, evidence, decision} <- Regression.wake_evidence(root, issue, marker),
          true <- Map.take(marker, Map.keys(evidence)) == evidence,
          %{"worker" => worker, "threadId" => thread, "runId" => run} <- marker,
          true <- Enum.all?([worker, thread, run, event, marker["instanceId"]], &safe_id?/1),
          %{environment_id: env, t3_project_id: project} <- Config.worker_by_id(config, worker),
-         archive = if(is_nil(env), do: root, else: marker["workerArchive"]),
-         true <- safe_archive?(archive) do
+         source = Map.get(marker, "archiveDirectory", marker["workerArchive"]),
+         true <- Map.get(marker, "workerArchive", source) == source,
+         archive = if(is_nil(env) and is_nil(source) and decision == "accepted", do: root, else: source),
+         true <- safe_archive?(archive),
+         true <- not is_nil(env) or local_source?(source, inbox, issue, marker, evidence, decision) do
       request = "qa:" <> digest([cycle, run])
-      identity = [request, worker, thread, evidence["manifestSha256"], marker["workerArchive"]]
+      identity = [request, worker, thread, evidence["manifestSha256"], source]
 
       %{
         identity: identity,
@@ -133,6 +136,16 @@ defmodule SymphonyT3.QAHandoff do
       {:ok, %File.Stat{}} -> %{reason: "qa_outcome_pending"}
       _ -> %{reason: "qa_invalid_evidence"}
     end
+  end
+
+  # A pending KOMP run must be reviewed in its original location. The
+  # controller copy includes ready.json, which is not a sealed artifact.
+  defp local_source?(nil, _inbox, _issue, _marker, _evidence, "accepted"), do: true
+
+  defp local_source?(path, inbox, issue, marker, evidence, decision) do
+    not String.starts_with?(path <> "/", Path.expand(inbox) <> "/") and
+      File.lstat(Path.join(path, "ready.json")) == {:error, :enoent} and
+      Regression.wake_evidence(path, issue, marker) == {:ok, evidence, decision}
   end
 
   defp safe_id?(id), do: is_binary(id) and Regex.match?(~r/\A[A-Za-z0-9_:.%=-]+\z/, id)

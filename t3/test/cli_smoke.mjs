@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -1088,7 +1088,10 @@ Work on {{ issue.identifier }}
   assert.equal(inventory.body.data.items.find((item) => item.issue_ref === plan.issueRef).classification, 'from_merging');
   const inbox = await mkdtemp(join(dir, 'inbox-'));
   const bundle = await mkdtemp(join(inbox, 'bundle-'));
+  const original = join(dir, 'runs', runtime.runId);
+  await mkdir(original, { recursive: true });
   for (const file of ['manifest.json', 'plan.json', 'runtime.json', 'send.json']) {
+    await cp(join(dir, file), join(original, file));
     await cp(join(dir, file), join(bundle, file));
   }
   const flags = ['--threads', '-', '--qa-inbox', inbox];
@@ -1100,16 +1103,32 @@ Work on {{ issue.identifier }}
   };
   assert.deepEqual(await wakePlan(), []);
   const rawDigest = createHash('sha256').update(await readFile(join(bundle, 'manifest.json'))).digest('hex');
-  await writeFile(join(bundle, 'ready.json'), JSON.stringify({
-    schemaVersion: 1, projectId: PROJECT_ID, issueRef: plan.issueRef, testEventId: plan.testEventId,
-    worker: 'default', threadId: pilot.threadId, instanceId: runtime.instanceId, runId: runtime.runId, mergedSha,
-    manifestSha256: rawDigest, reviewDecision: 'pending', outcome: 'PASS', planSha256: artifacts[0].sha256,
-  }));
+  const projection = {
+    issueRef: plan.issueRef, testEventId: plan.testEventId, instanceId: runtime.instanceId,
+    runId: runtime.runId, mergedSha, archiveDirectory: original, manifestSha256: rawDigest,
+    reviewDecision: 'pending', outcome: 'PASS', planSha256: artifacts[0].sha256,
+  };
+  const prepare = (changes = {}, project = PROJECT_ID) =>
+    spawnSync(process.execPath, ['scripts/qa-ready.mjs', project, 'default', bundle], {
+      input: JSON.stringify({ ...projection, ...changes }), encoding: 'utf8',
+    });
+  for (const bad of [{ outcome: 'FAIL' }, { reviewDecision: 'accepted' }, { testEventId: 'stale' },
+    { planSha256: 'wrong' }, { manifestSha256: 'wrong' }, { archiveDirectory: bundle }]) {
+    const rejected = prepare(bad);
+    assert.equal(rejected.status, 1);
+    assert.equal(rejected.stdout, '');
+  }
+  assert.equal(prepare({}, 'other').status, 1);
+  const ready = prepare();
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.equal(JSON.parse(ready.stdout).threadId, pilot.threadId);
+  await writeFile(join(bundle, 'ready.json'), ready.stdout);
   const busy = JSON.stringify([{ ...pilot, status: 'running' }, mergeThreads[1]]);
   assert.deepEqual(await wakePlan(busy), []);
   const [wake] = await wakePlan();
   assert.equal(wake.action, 'qa_ready');
   assert.equal(wake.review_decision, 'pending');
+  assert.equal(wake.archive, original);
   assert.deepEqual(wake.tool_calls, []);
   const claim = (threads) => runCli(['--workflow', qaPath, 'qa', 'claim', wake.claim_id, ...flags], threads);
   assert.equal((await claim(busy)).code, 3);
@@ -1119,6 +1138,8 @@ Work on {{ issue.identifier }}
   assert.equal(calls.length, 1);
   assert.equal(calls[0].tool, 't3_thread_send');
   assert.equal(calls[0].arguments.threadId, pilot.threadId);
+  assert.ok(calls[0].arguments.message.includes(original));
+  assert.ok(!calls[0].arguments.message.includes(bundle));
   assert.equal(calls[0].arguments.clientRequestId, wake.client_request_id);
   assert.match(calls[0].arguments.message, /--from Test --to QA --from-event "test-1"/);
   assert.equal((await wakePlan())[0].reason, 'qa_outcome_pending');

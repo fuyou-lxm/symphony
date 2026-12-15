@@ -2784,6 +2784,77 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert {:ok, %{changed: true, to: "QA"}} = CLI.evaluate(command)
   end
 
+  test "a KOMP projection points the remote Lead to the worker original", ctx do
+    prefix = qa_pool(ctx)
+    flags = qa_args(ctx, [qa_lead("kang")])
+    remote = "/private/qa/runs/R1"
+
+    publish(ctx, "kang",
+      plan: %{"projectItemId" => "PVTI_10", "leadThreadId" => "original"},
+      manifest: %{"review" => %{"decision" => "pending", "reviewer" => nil, "artifacts" => []}},
+      marker: %{"archiveDirectory" => remote}
+    )
+
+    assert {:ok, %{actions: [%{reason: "qa_invalid_evidence"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ flags)
+    path = Path.join(ctx.dir, "bundle/ready.json")
+    marker = path |> File.read!() |> Jason.decode!() |> Map.delete("workerArchive")
+    File.write!(path, Jason.encode!(marker))
+    assert {:ok, %{actions: [%{archive: ^remote, claim_id: id}]}} = CLI.evaluate(prefix ++ ["plan"] ++ flags)
+    assert {:ok, %{tool_calls: [%{arguments: call}]}} = CLI.evaluate(prefix ++ ["qa", "claim", id] ++ flags)
+    assert call["environmentId"] == "env-kang"
+    assert call["message"] =~ remote
+    refute call["message"] =~ ctx.dir
+  end
+
+  test "the local Lead must review the matching original outside the controller inbox", ctx do
+    prefix = qa_pool(ctx)
+    args = qa_args(ctx, [qa_lead("ming")])
+    inbox = Path.join(ctx.dir, "inbox")
+    flags = List.replace_at(args, -1, inbox)
+    plan = fn -> CLI.evaluate(prefix ++ ["plan"] ++ flags) end
+    original = Path.join(ctx.dir, "runs/R1")
+    bundle = Path.join(inbox, "bundle")
+
+    opts = [
+      plan: %{"projectItemId" => "PVTI_10", "leadThreadId" => "original"},
+      manifest: %{"review" => %{"decision" => "pending", "reviewer" => nil, "artifacts" => []}}
+    ]
+
+    regression_archive(original, opts)
+    publish_local = fn marker -> publish(%{ctx | dir: inbox}, "ming", Keyword.put(opts, :marker, marker)) end
+
+    for marker <- [
+          %{},
+          %{"archiveDirectory" => bundle},
+          %{"archiveDirectory" => original <> "/../R1"},
+          %{"archiveDirectory" => original, "workerArchive" => "/wrong"},
+          %{"archiveDirectory" => original <> "-missing"}
+        ] do
+      publish_local.(marker)
+      assert {:ok, %{actions: [%{reason: "qa_invalid_evidence"}]}} = plan.()
+    end
+
+    publish_local.(%{"archiveDirectory" => original})
+    assert {:ok, %{actions: [%{archive: ^original, claim_id: id}]}} = plan.()
+    command = prefix ++ ["qa", "claim", id] ++ flags
+
+    File.write!(Path.join(original, "observations/send.txt"), "changed")
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(command)
+    regression_archive(original, opts)
+    File.write!(Path.join(original, "ready.json"), "{}")
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(command)
+    File.rm!(Path.join(original, "ready.json"))
+
+    regression_archive(original, Keyword.update!(opts, :manifest, &Map.put(&1, "scope", "changed")))
+    assert {:error, :state_conflict, _, _} = CLI.evaluate(command)
+    assert Path.wildcard(Path.join(inbox, ".qa-attempt-*")) == []
+    regression_archive(original, opts)
+    assert {:ok, %{tool_calls: [%{arguments: call}]}} = CLI.evaluate(command)
+    assert call["message"] =~ original
+    refute call["message"] =~ bundle
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
   test "a Lead-bound acceptance needs a separate review and a reference to the same run", ctx do
     prefix = qa_pool(ctx)
     flags = qa_args(ctx, [qa_lead("kang")])

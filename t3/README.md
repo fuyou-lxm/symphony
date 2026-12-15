@@ -193,7 +193,7 @@ CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈
 
 证据缺失或不匹配时，交接命令退出 5 并保留 Test。CLI 校验归档的关联和完整性，真实环境观察由受信 Verifier 提供。Lead 仍需对照实际合并记录、部署回执和业务断言，禁止补造或改写报告。业务回归通过只允许移交 QA，正式验收和关单由外部验收方负责。
 
-[回归就绪交接协议](QA-HANDOFF.md) 说明 KOMP 的 `ready.json`、双机分工、去重、回执对账及旧单处理。`qa inventory` 只盘点 Test 事件。为 `plan` 显式传入 `--qa-inbox` 才会校验归档并选择空闲的原 Lead。只有执行阶段的 `qa claim` 会在控制目录写入尝试记录。
+[回归就绪交接协议](QA-HANDOFF.md) 说明如何用 `node scripts/qa-ready.mjs` 在原件之外生成 `ready.json`，并介绍双机分工、去重、回执对账及旧单处理。`qa inventory` 只盘点 Test 事件。为 `plan` 显式传入 `--qa-inbox` 才会校验归档并选择空闲的原 Lead。只有执行阶段的 `qa claim` 会在控制目录写入尝试记录。
 
 `plan` 不执行验收。QA 空闲时释放开发槽位，保留原会话。正常归档要求同时读到 `Done`、`CLOSED`、`COMPLETED` 和最近的 `QA → Done` 事件。非终态的 `NOT_PLANNED` / `DUPLICATE` 关闭按取消归档。异常时按下表对账。
 
