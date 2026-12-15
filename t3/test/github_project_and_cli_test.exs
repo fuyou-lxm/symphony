@@ -2420,12 +2420,14 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     }
 
     File.mkdir_p!(Path.join(dir, "observations"))
+    File.mkdir_p!(Path.join(dir, "review"))
 
-    files = [
-      {"frozen.json", Map.merge(plan, opts[:plan] || %{})},
-      {"runtime.json", Map.merge(runtime, opts[:runtime] || %{})},
-      {"observations/send.txt", "fixture business observation"}
-    ]
+    files =
+      [
+        {"frozen.json", Map.merge(plan, opts[:plan] || %{})},
+        {"runtime.json", Map.merge(runtime, opts[:runtime] || %{})},
+        {"observations/send.txt", "fixture business observation"}
+      ] ++ Keyword.get(opts, :extra_files, [])
 
     artifacts =
       Enum.map(files, fn {path, value} ->
@@ -2707,6 +2709,102 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     assert {:ok, %{tool_calls: [%{arguments: call}]}} = CLI.evaluate(claim)
     refute Map.has_key?(call, "environmentId")
     assert call["message"] =~ Path.join(ctx.dir, "bundle")
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "a complete pending run can wake only its frozen Lead for review, never write QA", ctx do
+    prefix = qa_pool(ctx)
+    flags = qa_args(ctx, [qa_lead("kang")])
+    frozen = %{"projectId" => nil, "projectItemId" => "PVTI_10", "leadThreadId" => "original"}
+    pending = %{"review" => %{"decision" => "pending", "reviewer" => nil, "artifacts" => []}}
+
+    for {changes, marker} <- [
+          {%{"projectId" => "other"}, %{}},
+          {%{"projectItemId" => "foreign"}, %{}},
+          {%{"leadThreadId" => "another"}, %{}},
+          {%{}, %{"reviewDecision" => "accepted"}},
+          {%{}, %{"outcome" => "FAIL"}},
+          {%{}, %{"planSha256" => "mismatch"}}
+        ] do
+      publish(ctx, "kang", plan: Map.merge(frozen, changes), manifest: pending, marker: marker)
+      assert {:ok, %{actions: [%{reason: "qa_invalid_evidence"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ flags)
+    end
+
+    publish(ctx, "kang", plan: frozen, manifest: pending, runtime: %{"outcome" => "NOT_RUN"})
+    assert {:ok, %{actions: [%{reason: "qa_invalid_evidence"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ flags)
+    publish(ctx, "kang", plan: frozen, manifest: pending, marker: %{"reviewDecision" => "pending", "outcome" => "PASS"})
+
+    assert {:ok, %{actions: [%{claim_id: id, review_decision: "pending", tool_calls: []}]}} =
+             CLI.evaluate(prefix ++ ["plan"] ++ flags)
+
+    assert {:ok, %{tool_calls: [%{arguments: args}]}} = CLI.evaluate(prefix ++ ["qa", "claim", id] ++ flags)
+    assert args["message"] =~ "reviewed copy"
+    refute args["message"] =~ ~s(--regression-archive "/opt/archive/R1")
+    assert args["environmentId"] == "env-kang"
+    assert {:ok, %{actions: [%{reason: "qa_outcome_pending"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ flags)
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+  end
+
+  test "real PASS with no accepted evidence review cannot write QA even through direct CLI", ctx do
+    prefix = qa_pool(ctx)
+
+    command =
+      prefix ++
+        [
+          "issue",
+          "status",
+          "Acme/PowerAgent#10",
+          "--from",
+          "Test",
+          "--to",
+          "QA",
+          "--from-event",
+          "E1",
+          "--regression-archive",
+          ctx.dir
+        ]
+
+    for review <- [
+          %{"decision" => "pending", "reviewer" => nil, "artifacts" => []},
+          nil,
+          %{"decision" => "changes_requested"},
+          %{"decision" => "accepted", "reviewer" => "a", "artifacts" => ["missing"]}
+        ] do
+      regression_archive(ctx.dir, manifest: %{"review" => review})
+      assert {:error, :transition_not_allowed, _, _} = CLI.evaluate(command)
+    end
+
+    for bad_plan <- [%{"projectId" => "other"}, %{"projectItemId" => "PVTI_other"}] do
+      regression_archive(ctx.dir, plan: bad_plan)
+      assert {:error, :transition_not_allowed, _, _} = CLI.evaluate(command)
+    end
+
+    assert Agent.get(ctx.agent, & &1.mutations) == []
+    regression_archive(ctx.dir, plan: %{"projectId" => "PVT_1", "projectItemId" => "PVTI_10"})
+    assert {:ok, %{changed: true, to: "QA"}} = CLI.evaluate(command)
+  end
+
+  test "a Lead-bound acceptance needs a separate review and a reference to the same run", ctx do
+    prefix = qa_pool(ctx)
+    flags = qa_args(ctx, [qa_lead("kang")])
+    frozen = %{"projectItemId" => "PVTI_10", "leadThreadId" => "original"}
+    previous = %{"id" => "R1", "manifestSha256" => String.duplicate("f", 64)}
+    review = %{"decision" => "accepted", "reviewer" => "Lead", "artifacts" => ["review/lead-review.json"]}
+    accepted = %{"previous" => previous, "review" => review}
+    opts = [plan: frozen, extra_files: [{"review/lead-review.json", %{"decision" => "accepted"}}]]
+
+    for invalid <- [
+          Map.delete(accepted, "previous"),
+          put_in(accepted, ["previous", "id"], "R2"),
+          put_in(accepted, ["previous", "manifestSha256"], "invalid"),
+          put_in(accepted, ["review", "artifacts"], ["observations/send.txt"])
+        ] do
+      publish(ctx, "kang", Keyword.put(opts, :manifest, invalid))
+      assert {:ok, %{actions: [%{reason: "qa_invalid_evidence"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ flags)
+    end
+
+    publish(ctx, "kang", Keyword.put(opts, :manifest, accepted))
+    assert {:ok, %{actions: [%{review_decision: "accepted"}]}} = CLI.evaluate(prefix ++ ["plan"] ++ flags)
     assert Agent.get(ctx.agent, & &1.mutations) == []
   end
 
