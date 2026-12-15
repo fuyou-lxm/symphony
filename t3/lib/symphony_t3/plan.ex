@@ -1519,6 +1519,7 @@ defmodule SymphonyT3.Plan do
     Issue #{action.issue_ref} entered #{action.status} at status_updated_at #{action.status_updated_at}.
     Continue only in this original managed Lead thread #{action.thread_id} and its bound worktree. Keep the issue in #{action.status} during this merge attempt.
     Follow the repository WORKFLOW.md Merging contract, including the current candidate helper and guard bound to this exact status_updated_at and the exact current candidate.
+    Fetch the target base branch first and run the authoritative merging guard from origin/master (never rely on a stale copy in the PR worktree).
     Read back the current board state and merge cycle. Validate the frozen PR candidate binding and guard checks for the repository, PR, base and head SHA before any merge. This wake-up and the board state alone do not bypass guard checks. Never grant or fabricate approval or candidate metadata.
     Do not introduce unapproved feature edits in Merging; sync the target base branch only as authorized by the repository WORKFLOW.md Merging contract when clean and re-verified, returning to In Review on conflicts or failed checks. Use power-land only when the contract authorizes it and all eligibility checks pass.
     Before any merge, reconcile prior attempts against the current remote PR and target branch. If an attempt's outcome is unknown, reconcile only. Do not retry or issue a duplicate merge after interruption.

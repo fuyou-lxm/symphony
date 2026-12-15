@@ -1966,6 +1966,7 @@ defmodule SymphonyT3.PlanTest do
     assert args["clientRequestId"] == action.client_request_id
     assert args["message"] =~ "original managed Lead thread lead-2"
     assert args["message"] =~ "WORKFLOW.md Merging contract"
+    assert args["message"] =~ "authoritative merging guard from origin/master"
     assert args["message"] =~ "exact current candidate"
     assert args["message"] =~ "2026-12-09T10:00:00Z"
     assert args["message"] =~ "Never grant or fabricate approval or candidate metadata"
