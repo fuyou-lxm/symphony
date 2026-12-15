@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluate } from '../scripts/poweragent-budget.mjs';
 
@@ -223,6 +226,20 @@ test('prior history binds a complete decision and prevents count rollback under 
   }
   input.workpad.body += '\n' + decision.marker;
   check('prepare', input, 'HUMAN');
+});
+
+test('CLI returns JSON through both a linked install directory and a linked script', t => {
+  const root = mkdtempSync(join(tmpdir(), 'budget-cli-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scripts = fileURLToPath(new URL('../scripts/', import.meta.url));
+  symlinkSync(scripts, join(root, 'current'), 'dir');
+  symlinkSync(join(scripts, 'poweragent-budget.mjs'), join(root, 'adapter.mjs'));
+  for (const entry of [join(root, 'current', 'poweragent-budget.mjs'), join(root, 'adapter.mjs')]) {
+    const input = fixture();
+    const result = spawnSync(process.execPath, [entry, 'prepare'], { input: JSON.stringify(input), encoding: 'utf8' });
+    assert.equal(result.status, 0);
+    assert.deepEqual(JSON.parse(result.stdout), evaluate('prepare', input));
+  }
 });
 
 test('process handles bad input without leaking it and cannot apply a recommendation', () => {

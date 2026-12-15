@@ -1,7 +1,6 @@
 // Offline PowerAgent Lead adapter. No model calls, writes, or execution authority.
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 
 const model = 'gpt-6.3-astra';
 const shadow = { mode: 'shadow', authorized: false, grantedRounds: 0 };
@@ -184,7 +183,9 @@ export function evaluate(mode, input) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node may resolve symlinks for the module while preserving the CLI path in argv.
+const entry = process.argv[1];
+if (entry && existsSync(entry) && realpathSync(entry) === realpathSync(new URL(import.meta.url))) {
   try {
     if (process.argv.length !== 3) throw new Error();
     console.log(JSON.stringify(evaluate(process.argv[2], JSON.parse(readFileSync(0, 'utf8')))));
