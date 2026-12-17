@@ -86,6 +86,18 @@ class Routing(unittest.TestCase):
             r.claim(token)
         self.assertFalse(list(self.state.iterdir()))
 
+    def test_flash_cannot_consume_qa_attempt(self):
+        qa = dict(action="qa_ready", issue_ref="org/repo#2", worker="ming", claim_id="a"*64, tool_calls=[])
+        with patch.object(r, "qa_inbox", return_value=self.state), patch.object(r, "claim_qa") as consume:
+            self.pending.write_text(json.dumps(dict(self.batch, actions=[qa, *self.work])))
+            with self.assertRaises(ValueError):
+                r.inspect_plan(self.ticket)
+            self.pending.write_text(json.dumps(dict(self.batch, actions=[qa])))
+            data = r.inspect_plan(self.ticket)
+            self.assertEqual(data["actions"], [dict(action="qa_ready", issue_ref="org/repo#2", worker="ming")])
+            self.assertNotIn(qa["claim_id"], json.dumps(data))
+            consume.assert_not_called()
+
     def test_expired_or_disabled(self):
         for guard in (patch.object(r, "old_enabled", return_value=True),
                       patch.object(r.time, "time", return_value=self.batch["expires"])):
@@ -137,12 +149,23 @@ class Routing(unittest.TestCase):
         t3.write_text("#!/bin/sh\ncat <<'END'\n" + json.dumps({"thread": executor}) + "\nEND\n")
         t3.chmod(0o700)
 
+        acp = home / "mock-acp.cjs"
+        acp.write_text("""
+            const args = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            if (process.argv[3] !== "t3_thread_send" || args.message !== "private payload") process.exit(1);
+            console.log(JSON.stringify({structuredContent:{delivery:"started",threadId:"lead",messageId:"m",runId:"run",status:"running"}}));
+        """)
         def execute(cmd, ok=True, tid="neon"):
             result = subprocess.run(shlex.split(cmd), capture_output=True, text=True,
-                                    env={**os.environ, "HOME": str(home), "T3CODE_THREAD_ID": tid})
+                                    env={**os.environ, "HOME": str(home), "T3CODE_THREAD_ID": tid,
+                                         "T3_ACP_MCP_NODE": "node", "T3_ACP_MCP_ENTRYPOINT": str(acp),
+                                         "T3_ACP_MCP_ENDPOINT": "mock", "T3_ACP_MCP_AUTHORIZATION": "mock"})
             self.assertEqual(result.returncode == 0, ok, result.stderr)
             return result.stdout.strip()
 
+        self.work[0].update(thread_id="lead", client_request_id="test")
+        self.work[0]["tool_calls"][0]["arguments"].update(mode="queue", clientRequestId="test", threadId="lead")
+        self.pending.write_text(json.dumps(self.batch))
         self.pending.rename(state / self.pending.name)
         first = next(line for line in r.controller_prompt(self.ticket).splitlines() if " --inspect " in line)
         result = json.loads(execute(first))
@@ -150,7 +173,9 @@ class Routing(unittest.TestCase):
         execute(first, False)
         execute(result["claimCommand"], False, "test")
         execute(result["claimCommand"], False, "another")
-        claimed = Path(execute(result["claimCommand"]))
+        receipt = json.loads(execute(result["claimCommand"]))
+        self.assertEqual(receipt["completed"][0]["threadId"], "lead")
+        claimed = state / ("claimed-" + shlex.split(result["claimCommand"])[-1] + ".json")
         self.assertEqual(json.loads(claimed.read_text()), self.batch)
         execute(result["claimCommand"], False)
 

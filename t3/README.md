@@ -51,10 +51,10 @@ cd symphony/t3
 ming 的 LaunchAgent 每 180 秒运行一次 `scripts/reconcile.py --apply`，原 T3 定时任务保持停用。脚本按 ming、kang 的最新快照计算一次计划。只有报告或没有动作时，不调用模型。
 
 1. 主控会话使用 Claude 通道的 DeepSeek 4.1 Flash（`claudeAgent`、`group/auto-deepseek-v4-1-flash[1m]`、`effort=high`）。Flash 调用 `--inspect` 读取本轮动作摘要，确认状态为 `ready` 且有可执行动作后，才委派一次。
-2. Gemini 4 Neon（`antigravity`、`gemini-4-neon`、`thought_level=high`）用 `--claim` 领取完整计划，按原顺序执行。领取时校验它是主控的活动子任务。
+2. Gemini 4 Neon（`antigravity`、`gemini-4-neon`、`thought_level=high`）用 `--execute` 领取完整计划，按原顺序执行。领取时校验它是主控的活动子任务。QA 仅在领取时消耗尝试，发送前仍需复查原 Lead。
 3. 两步共用 180 秒有效期。主控模型不符、票据过期或执行结果不明时，停止本轮，等下轮重新观察。日志的 `sent` 仅表示主控收到请求，可用 `controllerRunId` 核对实际执行结果。
 
-可在受保护的 `~/.config/symphony-t3/poweragent/reconcile.json` 配置一个调度执行器备用模型：
+可在受保护的 `~/.config/symphony-t3/poweragent/reconcile.json` 配置一个 Codex 调度执行器备用模型：
 
 ```json
 {
@@ -67,6 +67,10 @@ ming 的 LaunchAgent 每 180 秒运行一次 `scripts/reconcile.py --apply`，�
 ```
 
 Neon 子任务明确因配额耗尽失败且尚未领取计划时，主控可用 `--fallback <执行票据> --failed-thread <原子任务ID>` 转交一次。命令核对原子任务归属、模型、失败回执及本轮领取命令，保留原计划与到期时间；备用子任务使用新票据领取。超时、认证错误、普通 HTTP 429、已领取、部分执行或结果不明均不切换。备用失败即停止，不再次转交。此配置只覆盖调度执行器，Issue Lead 仍使用各 Worker 的 `model_selection`。未配置时保持只使用 Neon。
+
+收到带恢复倒计时的 Neon 配额失败回执后，调度器会在本机记录恢复时间。冷却期间，新计划直接交给同一个 Codex 备用配置。到期、配置变更或记录不可读时重新选用 Neon。未给出恢复时间的明确配额失败只影响当前未领取的计划。
+
+两个执行器共用 `scripts/execute-plan.cjs`。Neon 通过会话内 ACP 传递参数，Codex 在 `functions.exec` 中加载本机脚本，将领取结果作为 JSON 数据传入。模型只需返回执行回执。出现部分成功、结果不明或 QA 会话已变化时停止，由下一次巡检重新核对。升级时须同步更新两个执行脚本及巡检脚本。
 
 ## 手动构建
 

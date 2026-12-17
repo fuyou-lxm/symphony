@@ -724,11 +724,20 @@ defmodule SymphonyT3.GitHubProject do
   end
 
   defp needs_status_timeline?(issue, config, opts) do
-    include_test = Config.qa_enabled?(config) and Keyword.get(opts, :test_events, false)
-
     issue.issue_state == "OPEN" and is_binary(issue.id) and is_binary(issue.state) and
-      (include_test or not same_name?(issue.state, "Test")) and
-      not match?({:ok, {:terminal, _}}, Config.state_role(config, issue.state))
+      not match?({:ok, {:terminal, _}}, Config.state_role(config, issue.state)) and
+      relevant_history?(issue, config, opts)
+  end
+
+  defp relevant_history?(issue, config, opts) do
+    refs = opts[:plan_test_refs]
+
+    if same_name?(issue.state, "Test") do
+      Config.qa_enabled?(config) and
+        if refs, do: MapSet.member?(refs, issue.ref), else: Keyword.get(opts, :test_events, false)
+    else
+      is_nil(refs) or MapSet.member?(opts[:managed_refs], issue.ref) or Config.state_role(config, issue.state) != :error
+    end
   end
 
   defp fetch_status_timeline_batches([], _config, _token, acc), do: {:ok, acc}
