@@ -40,35 +40,44 @@ defmodule SymphonyT3.QAHandoff do
       else: {:error, :invalid_config, "QA handoff requires the opt-in QA workflow", %{}}
   end
 
-  @spec observe(Config.t(), [map()], Path.t() | nil, term()) :: tuple()
-  def observe(_config, _issues, nil, _snapshot), do: {:ok, %{}}
+  @spec markers(Config.t(), Path.t() | nil) :: tuple()
+  def markers(_config, nil), do: {:ok, []}
 
-  def observe(config, issues, inbox, snapshot) do
+  def markers(config, inbox) do
     with :ok <- enabled(config),
          {:ok, entries} <- entries(inbox) do
-      current =
-        for issue <- issues,
-            issue.issue_state == "OPEN",
-            String.downcase(issue.state || "") == "test",
-            classify(issue.status_transition) == "from_merging",
-            into: %{},
-            do: {{issue.ref, issue.status_transition.id}, issue}
-
-      ready =
+      markers =
         for name <- Enum.sort(entries),
             not String.starts_with?(name, "."),
             root = Path.join(inbox, name),
-            {:ok, %{"schemaVersion" => 1, "projectId" => project, "issueRef" => ref, "testEventId" => event} = marker} <-
+            {:ok, %{"schemaVersion" => 1, "projectId" => project, "issueRef" => _, "testEventId" => _} = marker} <-
               [Regression.ready_marker(root)],
             project == config.project_id,
-            issue = current[{ref, event}],
-            do: {ref, candidate(inbox, root, marker, issue, config)}
+            do: {root, marker}
 
-      if complete_pool?(snapshot, config) do
-        {:ok, ready |> Enum.group_by(&elem(&1, 0), &elem(&1, 1)) |> Map.new(&unique/1)}
-      else
-        {:ok, Map.new(ready, fn {ref, _} -> {ref, %{reason: "qa_incomplete_pool"}} end)}
-      end
+      {:ok, markers}
+    end
+  end
+
+  @spec observe(Config.t(), [map()], Path.t() | nil, term(), list()) :: tuple()
+  def observe(config, issues, inbox, snapshot, markers) do
+    current =
+      for issue <- issues,
+          issue.issue_state == "OPEN",
+          String.downcase(issue.state || "") == "test",
+          classify(issue.status_transition) == "from_merging",
+          into: %{},
+          do: {{issue.ref, issue.status_transition.id}, issue}
+
+    ready =
+      for {root, %{"issueRef" => ref, "testEventId" => event} = marker} <- markers,
+          issue = current[{ref, event}],
+          do: {ref, candidate(inbox, root, marker, issue, config)}
+
+    if complete_pool?(snapshot, config) do
+      {:ok, ready |> Enum.group_by(&elem(&1, 0), &elem(&1, 1)) |> Map.new(&unique/1)}
+    else
+      {:ok, Map.new(ready, fn {ref, _} -> {ref, %{reason: "qa_incomplete_pool"}} end)}
     end
   end
 

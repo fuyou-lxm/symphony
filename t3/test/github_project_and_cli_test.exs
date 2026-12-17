@@ -2285,6 +2285,32 @@ defmodule SymphonyT3.GitHubProjectAndCLITest do
     Agent.update(ctx.agent, &%{&1 | items: [item]})
   end
 
+  test "planning reads marked tests and active history without changing inventory", ctx do
+    qa_workflow(ctx)
+    {:ok, %{config: front}} = SymphonyT3.Core.load_workflow(ctx.workflow_path)
+    {:ok, config} = Config.from_workflow(front)
+    states = ["Test", "Test", "Backlog", "Backlog", "Merging", "Rework", "Todo"]
+    items = for {state, n} <- Enum.with_index(states, 1), do: project_item("item#{n}", n, state)
+    Agent.update(ctx.agent, &%{&1 | items: items, queries: []})
+    opts = [plan_test_refs: MapSet.new(["Acme/PowerAgent#1"]), managed_refs: MapSet.new(["Acme/PowerAgent#4"])]
+    assert {:ok, rows} = GitHubProject.list_issues(config, opts)
+    assert length(rows) == 7
+
+    timeline_ids = fn ->
+      for {query, vars} <- Agent.get(ctx.agent, & &1.queries),
+          query =~ "T3IssueStatusTimelines",
+          id <- vars["ids"],
+          into: MapSet.new(),
+          do: id
+    end
+
+    ids = fn ns -> MapSet.new(ns, &Enum.at(items, &1 - 1)["content"]["id"]) end
+    assert timeline_ids.() == ids.([1, 4, 5, 6, 7])
+    Agent.update(ctx.agent, &%{&1 | queries: []})
+    assert {:ok, _} = GitHubProject.list_issues(config, test_events: true)
+    assert timeline_ids.() == ids.(1..7)
+  end
+
   test "Test completion verifies the closing actor and the current closure event", ctx do
     prefix = qa_workflow(ctx)
 

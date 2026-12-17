@@ -220,13 +220,14 @@ defmodule SymphonyT3.CLI do
              into: MapSet.new(),
              do: thread.issue_ref
            ),
+         {:ok, markers} <- QAHandoff.markers(config, inbox),
          {:ok, issues} <-
            GitHubProject.list_issues(config,
              open_only: false,
              managed_refs: managed_refs,
-             test_events: not is_nil(inbox)
+             plan_test_refs: MapSet.new(markers, fn {_, marker} -> marker["issueRef"] end)
            ),
-         {:ok, ready} <- QAHandoff.observe(config, issues, inbox, raw_threads) do
+         {:ok, ready} <- QAHandoff.observe(config, issues, inbox, raw_threads, markers) do
       plan = Plan.compute(issues, threads, config, unavailable_workers: unavailable_workers, qa_ready: ready)
 
       if claim do
