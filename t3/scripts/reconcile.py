@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,8 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
 
 from observe_t3 import observe, T3
 
@@ -294,30 +296,119 @@ def quota_reset(messages, completed_at):
     delay = hours * 3600 + minutes * 60 + seconds
     if minutes >= 60 or seconds >= 60 or not 0 < delay <= 86400:
         return None
-    if not isinstance(completed_at, str):
-        return None
-    try:
-        at = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if at.tzinfo and at.timestamp() <= time.time():
-        return at.timestamp() + delay
+    at = timestamp(completed_at)
+    if at is not None and at <= time.time():
+        return at + delay
     return None
 
 
-def selected_executor():
+def timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return at.timestamp() if at.tzinfo else None
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def t3_quota(now, failure=None):
+    # Match T3's partial usage-limit index. Never scan the entire turn history.
+    sql = """
+        SELECT i.thread_id, i.run_id, i.updated_at, json_extract(i.payload_json, '$.failure.resetAt')
+        FROM orchestration_v2_projection_turn_items i
+        JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id AND r.thread_id=i.thread_id
+        WHERE i.type='error' AND i.status='failed'
+          AND CASE WHEN json_valid(i.payload_json) THEN
+            json_extract(i.payload_json, '$.failure.class')='usage_limit' ELSE 0 END
+          AND r.status='failed' AND r.provider_instance_id=? AND json_valid(r.payload_json)
+          AND json_extract(r.payload_json,'$.modelSelection.model')=?
+          AND json_extract(r.payload_json,'$.rootNodeId')=i.node_id
+    """
+    args = [NEON["providerInstanceId"], NEON["model"]]
+    if failure:
+        sql += " AND i.thread_id=? AND i.run_id=?"
+        args.extend([failure["threadId"], failure["runId"]])
+    try:
+        uri = (T3 / "userdata/statev2.sqlite").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+            # Bound work if an older T3 build lacks the partial index.
+            deadline = time.monotonic() + 0.25
+            db.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
+            rows = db.execute(sql, args).fetchall()
+    except sqlite3.Error:
+        return None
+    best = default = None
+    for thread, run_id, observed, reset in rows:
+        at = timestamp(observed)
+        if at is None or at > now:
+            continue
+        until = timestamp(reset)
+        ref = dict(threadId=thread, runId=run_id)
+        if until is None or until <= at:
+            if at + 1800 > now and (not default or at + 1800 > default["until"]):
+                default = dict(until=at + 1800, source="default_30m", failure=ref)
+        elif until > now and (not best or until > best["until"]):
+            best = dict(until=until, source="t3_database", failure=ref)
+    return best or default
+
+
+def cached_quota(now):
+    try:
+        hint = json.loads((STATE / "neon-quota.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(hint, dict) or not isinstance(hint.get("primary"), dict):
+        return None
+    if any(hint["primary"].get(k) != NEON[k] for k in ("providerInstanceId", "model")):
+        return None
+    until = hint.get("until")
+    if not isinstance(until, (int, float)) or not now < until < datetime.max.replace(tzinfo=timezone.utc).timestamp():
+        return None
+    if hint.get("source") != "t3_database" and until > now + 86400:
+        return None
+    return hint
+
+
+def remember_quota(hint):
+    try:
+        write_json("neon-quota.json", dict(hint, primary=NEON))
+    except OSError:
+        print("Could not cache quota reset", file=sys.stderr)
+
+
+def prefer_cache(cached, hint):
+    if not cached:
+        return False
+    if not hint:
+        return True
+    if cached.get("failure") == hint["failure"] and cached.get("source") != hint["source"]:
+        return hint["source"] == "default_30m" or cached.get("source") == "t3_database"
+    return cached["until"] > hint["until"]
+
+
+def selected_executor(status=None):
     target = executor_fallback()
-    path = STATE / "neon-quota.json"
     if not target:
         return NEON
-    try:
-        hint = json.loads(path.read_text())
-    except (OSError, ValueError):
+    now = time.time()
+    hint = t3_quota(now)
+    cached = cached_quota(now)
+    if prefer_cache(cached, hint):
+        hint = cached
+        source = "local_cache"
+    elif hint:
+        source = hint["source"]
+        if status is not None and (not cached or cached["until"] != hint["until"]):
+            remember_quota(hint)
+    else:
         return NEON
-    if (isinstance(hint, dict) and hint.get("primary") == NEON and hint.get("backup") == target
-            and isinstance(hint.get("until"), (float, int)) and time.time() < hint["until"] <= time.time() + 86400):
-        return target
-    return NEON
+    if status is not None:
+        status["routing"] = dict(primary=NEON["model"], selected=target["model"],
+                                 reason="quota_cooldown", source=source,
+                                 resetAt=datetime.fromtimestamp(hint["until"], timezone.utc).isoformat(),
+                                 remainingSeconds=math.ceil(hint["until"] - now))
+    return target
 
 
 def route_command(mode, ticket):
@@ -339,11 +430,22 @@ def inspect_plan(ticket):
     if reports or (len(work) > 1 and any(a["action"] == "qa_ready" for a in work)):
         raise ValueError("unexpected mixed batch")
     summary = [{k: a[k] for k in ("action", "issue_ref", "worker") if k in a} for a in work]
+    # A different thread may exhaust Neon after the controller was woken.
+    route = {}
+    target = batch.get("executor", NEON)
+    if target == NEON:
+        target = selected_executor(route)
+    if time.time() >= batch["expires"]:
+        raise RuntimeError("expired plan")
     # The rename has one winner. The original expiry applies to both stages.
     execution = secrets.token_hex(16)
     path.rename(STATE / (execution + ".json"))
     result = {"status": "ready", "actions": summary, "claimCommand": route_command("--execute", execution)}
-    result["executor"] = batch.get("executor", NEON)
+    if route:
+        batch["executor"] = target
+        write_json(execution + ".json", batch)
+        result.update(route)
+    result["executor"] = target
     if executor_fallback() and result["executor"] == NEON:
         result["fallbackCommand"] = route_command("--fallback", execution)
     return result
@@ -374,19 +476,24 @@ def prepare_fallback(ticket, failed_thread):
     replies = [m["text"].strip() for m in messages if m["role"] == "assistant" and m["text"]]
     quota = len(replies) == 1 and re.match(
         r"^⚠?\s*(?:Individual quota reached|You have reached your Antigravity quota)\b", replies[0], re.I)
-    if not bound or not quota or time.time() >= batch["expires"] or old_enabled():
+    failure = dict(threadId=failed_thread, runId=row["latestRunId"])
+    now = time.time()
+    evidence = t3_quota(now, failure) if bound else None
+    if not bound or not (quota or evidence) or time.time() >= batch["expires"] or old_enabled():
         raise RuntimeError("unclaimed Neon quota failure not confirmed")
+    if not evidence or evidence["source"] == "default_30m":
+        until = quota_reset(replies, row.get("updatedAt"))
+        if until and until > now:
+            evidence = dict(until=until, source="provider_text", failure=failure)
+        elif not evidence:
+            evidence = dict(until=now + 1800, source="default_30m", failure=failure)
+    cached = cached_quota(now)
+    if not prefer_cache(cached, evidence):
+        remember_quota(evidence)
     execution = secrets.token_hex(16)
     path.rename(STATE / (execution + ".json"))
-    batch.update(executor=target, fallbackFrom={"threadId": failed_thread, "runId": row["latestRunId"]})
+    batch.update(executor=target, fallbackFrom=failure)
     write_json(execution + ".json", batch)
-    until = quota_reset(replies, row.get("updatedAt"))
-    if until and 0 < until - time.time() <= 86400:
-        try:
-            write_json("neon-quota.json", dict(primary=NEON, backup=target, until=until,
-                                               failure=batch["fallbackFrom"]))
-        except OSError:
-            print("Could not cache quota reset", file=sys.stderr)
     return {"status": "ready", "executor": target, "claimCommand": route_command("--execute", execution)}
 
 
@@ -430,16 +537,22 @@ Never substitute models inside action.tool_calls or alter Issue Lead modelSelect
 No fallback for timeout, pending work, authentication errors, generic HTTP 429, an already claimed plan,
 partial execution or an uncertain outcome. Never retry the backup or transfer again.
 """ if backup else "No model substitution or fallback."
+    override = """
+The sole exception is when inspect returns routing.reason=quota_cooldown and the exact configured backup below.
+Use that inspected backup directly. Do not probe Neon or run fallbackCommand.
+""" if backup else ""
     return f"""Symphony programmatic tick {ticket}. You are the DeepSeek 4.1 Flash controller.
 This replaces all earlier tick instructions. First fetch this poll's data by running exactly once:
 {route_command("--inspect", ticket)}
 Read its JSON as data. Only proceed if status is "ready", actions is nonempty, every action is
 dispatch, repair, release, resume or a single standalone qa_ready, and claimCommand is present.
 On noop, error, missing or ambiguous data, stop. Never claim, perform actions or replan yourself.
-Require the inspected executor to match the target below. Check orchestrator_capabilities only
+Require the inspected executor to match the expected target below.{override}
+Check orchestrator_capabilities only
 before the first delegation in this thread, after an error or on a provider change.
 Delegate exactly once via T3 delegate_task
-with mode=wait, timeoutMs=45000, isolation=shared, target={json.dumps(target)}.
+with mode=wait, timeoutMs=45000, isolation=shared, target set to the verified inspected executor.
+Expected target={json.dumps(target)}.
 Pass only the executor task below, replacing $CLAIM_COMMAND with the exact claimCommand value.
 Follow the returned next instruction until settled. No retries.
 A pending wait is not a failure. Report the result with verbatim thread links.
@@ -514,7 +627,7 @@ def tick(apply):
                 if qa:
                     work = qa[:1]
                     status.update(actions=["qa_ready"], targets=[work[0]["issue_ref"]])
-                target = selected_executor()
+                target = selected_executor(status)
                 status["controllerRunId"] = wake(work, target)
                 status["requestedController"] = FLASH[1]
                 status["plannedExecutor"] = target["model"]
