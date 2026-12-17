@@ -24,7 +24,8 @@ dialyzer:
 
 smoke:
 	$(MIX) escript.build
-	node --test test/poweragent-budget.test.mjs
+	node --test test/poweragent-budget.test.mjs test/execute-plan.test.cjs
+	python3 -B -m unittest discover -s test -p 'test*.py'
 	node test/cli_smoke.mjs
 
 install:

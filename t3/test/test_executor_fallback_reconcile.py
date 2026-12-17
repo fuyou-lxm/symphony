@@ -64,6 +64,38 @@ class ExecutorFallback(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.transfer()
 
+    def test_confirmed_quota_skips_neon_until_reset(self):
+        now = int(r.time.time())
+        self.failure["thread"]["updatedAt"] = r.datetime.fromtimestamp(now).astimezone().isoformat()
+        self.failure["messages"][-1]["text"] = (
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h16m47s.")
+        self.transfer()
+        self.assertEqual(r.selected_executor(), self.backup)
+        with patch.object(r, "run", return_value={"threadId": "controller", "runId": "2"}) as send:
+            r.wake(self.work, r.selected_executor())
+        prompt = send.call_args.args[1].decode()
+        self.assertNotIn("ONE AUTHORIZED FALLBACK", prompt)
+        ticket = next(self.state.glob("check-*.json")).stem[6:]
+        inspection = r.inspect_plan(ticket)
+        self.assertEqual(inspection["executor"], self.backup)
+        self.assertNotIn("fallbackCommand", inspection)
+        with patch.object(r.time, "time", return_value=now+11807):
+            self.assertEqual(r.selected_executor(), r.NEON)
+
+    def test_no_cooldown_from_untrusted_or_invalid_duration(self):
+        for message in ["HTTP 429", "Resets in 1h.", "Individual quota reached. Resets in 99h.",
+                        "Example: Individual quota reached. Resets in 5m."]:
+            self.assertIsNone(r.quota_reset([message], "2026-12-17T10:00:00Z"))
+        self.assertIsNone(r.quota_reset(["Individual quota reached. Resets in 5m."], None))
+
+    def test_damaged_cache_or_invalid_timestamp_does_not_block_dispatch(self):
+        for data in ["{", "null", '{"until":"never"}']:
+            (self.state / "neon-quota.json").write_text(data)
+            self.assertEqual(r.selected_executor(), r.NEON)
+        self.failure["thread"]["updatedAt"] = "bad"
+        self.assertEqual(self.transfer()["executor"], self.backup)
+        self.assertEqual(r.selected_executor(), r.NEON)
+
     def test_rejects_busy_unrelated_or_reused_child(self):
         for change in (dict(status="waiting"), dict(status="completed"), dict(activeRunId="active"),
                        dict(parentThreadId="other"), dict(relationshipToParent="fork"), dict(runCount=2),
@@ -150,7 +182,7 @@ class ExecutorFallback(unittest.TestCase):
         self.assertIn(json.dumps(self.backup), prompt)
         self.assertIn("--failed-thread", prompt)
         self.assertIn("generic HTTP 429", prompt)
-        self.assertIn("JSON.parse(JSON.stringify(value))", prompt)
+        self.assertIn("mod.exports(batch,", prompt)
         with patch.object(r, "SETTINGS", {}):
             self.assertNotIn("ONE AUTHORIZED FALLBACK", r.controller_prompt(self.ticket))
         with patch.object(r, "SETTINGS", {"executorFallback": {"model": "invalid"}}), self.assertRaises(ValueError):

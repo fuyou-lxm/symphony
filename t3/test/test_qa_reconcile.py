@@ -94,7 +94,7 @@ class QA(unittest.TestCase):
                                      summary={})
         with patch.object(r, "busy", return_value=False), patch.object(r, "notify"), patch.object(r, "wake") as wake:
             self.assertEqual(r.tick(True)["targets"], ["org/repo#1"])
-            wake.assert_called_once_with([self.action])
+            wake.assert_called_once_with([self.action], r.NEON)
         self.cli.assert_called_once()
 
     def test_duplicate_owner_and_remote_owner(self):
