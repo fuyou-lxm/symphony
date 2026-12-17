@@ -22,7 +22,7 @@ class ExecutorFallback(unittest.TestCase):
         self.state = Path(tmp.name)
         self.backup = {"providerInstanceId": "codex", "model": "gpt-6.1-sol",
                        "options": {"reasoningEffort": "high"}}
-        self.patch = patch.multiple(r, STATE=self.state, CONTROLLER="controller", old_enabled=lambda: False,
+        self.patch = patch.multiple(r, STATE=self.state, T3=self.state, CONTROLLER="controller", old_enabled=lambda: False,
                                     SETTINGS={"executorFallback": self.backup})
         self.patch.start()
         self.addCleanup(self.patch.stop)
@@ -94,7 +94,7 @@ class ExecutorFallback(unittest.TestCase):
             self.assertEqual(r.selected_executor(), r.NEON)
         self.failure["thread"]["updatedAt"] = "bad"
         self.assertEqual(self.transfer()["executor"], self.backup)
-        self.assertEqual(r.selected_executor(), r.NEON)
+        self.assertEqual(r.selected_executor(), self.backup)
 
     def test_rejects_busy_unrelated_or_reused_child(self):
         for change in (dict(status="waiting"), dict(status="completed"), dict(activeRunId="active"),
