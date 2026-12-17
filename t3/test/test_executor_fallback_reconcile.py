@@ -1,4 +1,4 @@
-"""Quota fallback preserves the unclaimed plan and its original expiry."""
+"""Quota fallback preserves the unclaimed plan and the original QA boundary."""
 from contextlib import redirect_stdout
 from io import StringIO
 import json
@@ -125,6 +125,21 @@ class ExecutorFallback(unittest.TestCase):
             r.claim(token)
         with self.assertRaises(FileNotFoundError):
             r.require_executor(token)
+
+    def test_qa_is_not_consumed_until_backup_claim(self):
+        qa = dict(action="qa_ready", issue_ref="org/repo#1", worker="ming", claim_id="b" * 64, tool_calls=[])
+        self.batch["actions"] = [qa]
+        self.path.write_text(json.dumps(self.batch))
+        with patch.object(r, "claim_qa", return_value=qa) as consume:
+            result = self.transfer()
+            consume.assert_not_called()
+            token = shlex.split(result["claimCommand"])[-1]
+            with redirect_stdout(StringIO()):
+                r.claim(token)
+            consume.assert_called_once_with(qa, self.batch["expires"])
+            with self.assertRaises(FileNotFoundError):
+                self.transfer()
+            self.assertEqual(consume.call_count, 1)
 
     def test_inspection_and_prompt_expose_configured_backup_only(self):
         self.path.rename(self.state / ("check-" + self.ticket + ".json"))

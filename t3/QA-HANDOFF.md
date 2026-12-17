@@ -85,3 +85,11 @@ t3:
 仅在本轮真实回归全部通过且有权收口时，由该外部脚本按完成关闭 Issue。GitHub Project 将 Test 同步为 Done 后，Symphony 用最新 ClosedEvent 的账号与时间核对并归档原会话。关闭事件须位于当前状态事件前 15 秒内，关闭原因必须为 COMPLETED。失败、未执行或证据存疑不能关闭。脚本保存验收证据，Symphony 不从评论中的 PASS 文字推断结论。
 
 该选项信任 GitHub 账号，无法区分同账号下的不同程序。其他账号、非 Test 来源或缺失关闭事件继续对账。QA → Done 的现有路径保留，开发 CLI 的 Done 禁写保持生效。对已获该例外授权的历史关单可只读核对原事件，不补写 QA、不重开或再次关闭。
+
+## ming 定时巡检接入
+
+在 `~/.config/symphony-t3/poweragent/reconcile.json` 中设置 `qaInbox` 为同目录下 `qa-inbox` 的绝对路径。目录由当前用户持有，权限 0700，禁止符号链接。KOMP 发布方的 `qaPilot.inbox` 必须使用同一路径。`reconcile/inbox.json` 只记录桌面通知。
+
+- `/usr/bin/python3 -B scripts/reconcile.py` 只读试算。定时任务沿用原有 `--apply`，可从 `reconcile/latest.json` 的 `qaInboxEnabled` 确认接入。试算不会领取。
+- 仅为 ming 原 Lead 自动领取。必须成功观察 ming 和 kang，确认唯一归属。每次只处理一个 QA 候选，其他任务下轮重新规划。领取前刷新双机快照，领取前后检查原 Lead，执行器在发送前再次读取。若结果不明，按上文核对尝试记录。kang 原 Lead 尚未接入自动领取。
+- 停用时在控制器空闲且没有在途任务时移除配置中的 `qaInbox`，保留收件箱、原件和全部尝试记录。不要同时开启旧调度器。

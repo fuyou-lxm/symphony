@@ -86,6 +86,18 @@ class Routing(unittest.TestCase):
             r.claim(token)
         self.assertFalse(list(self.state.iterdir()))
 
+    def test_flash_cannot_consume_qa_attempt(self):
+        qa = dict(action="qa_ready", issue_ref="org/repo#2", worker="ming", claim_id="a"*64, tool_calls=[])
+        with patch.object(r, "qa_inbox", return_value=self.state), patch.object(r, "claim_qa") as consume:
+            self.pending.write_text(json.dumps(dict(self.batch, actions=[qa, *self.work])))
+            with self.assertRaises(ValueError):
+                r.inspect_plan(self.ticket)
+            self.pending.write_text(json.dumps(dict(self.batch, actions=[qa])))
+            data = r.inspect_plan(self.ticket)
+            self.assertEqual(data["actions"], [dict(action="qa_ready", issue_ref="org/repo#2", worker="ming")])
+            self.assertNotIn(qa["claim_id"], json.dumps(data))
+            consume.assert_not_called()
+
     def test_expired_or_disabled(self):
         for guard in (patch.object(r, "old_enabled", return_value=True),
                       patch.object(r.time, "time", return_value=self.batch["expires"])):

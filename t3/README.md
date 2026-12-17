@@ -51,7 +51,7 @@ cd symphony/t3
 ming 的 LaunchAgent 每 180 秒运行一次 `scripts/reconcile.py --apply`，原 T3 定时任务保持停用。脚本按 ming、kang 的最新快照计算一次计划。只有报告或没有动作时，不调用模型。
 
 1. 主控会话使用 Claude 通道的 DeepSeek 4.1 Flash（`claudeAgent`、`group/auto-deepseek-v4-1-flash[1m]`、`effort=high`）。Flash 调用 `--inspect` 读取本轮动作摘要，确认状态为 `ready` 且有可执行动作后，才委派一次。
-2. Gemini 4 Neon（`antigravity`、`gemini-4-neon`、`thought_level=high`）用 `--claim` 领取完整计划，按原顺序执行。领取时校验它是主控的活动子任务。
+2. Gemini 4 Neon（`antigravity`、`gemini-4-neon`、`thought_level=high`）用 `--claim` 领取完整计划，按原顺序执行。领取时校验它是主控的活动子任务。QA 仅在领取时消耗尝试，发送前仍需复查原 Lead。
 3. 两步共用 180 秒有效期。主控模型不符、票据过期或执行结果不明时，停止本轮，等下轮重新观察。日志的 `sent` 仅表示主控收到请求，可用 `controllerRunId` 核对实际执行结果。
 
 可在受保护的 `~/.config/symphony-t3/poweragent/reconcile.json` 配置一个调度执行器备用模型：
