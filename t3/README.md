@@ -46,6 +46,28 @@ cd symphony/t3
   不需要开启定时调度线程。
 - **各自运行 `Symphony` 定时调度器**：如果多名同事在同一块看板上各自运行 `Symphony`，每个人的 `WORKFLOW.md` **必须配置互斥的 `t3.assignees` 列表**（例如同事 A 写 `assignees: [alice]`，同事 B 写 `assignees: [bob]`），防止两台机器同时派发同一个 `Todo` Issue。
 
+### PowerAgent 定时巡检
+
+ming 的 LaunchAgent 每 180 秒运行一次 `scripts/reconcile.py --apply`，原 T3 定时任务保持停用。脚本按 ming、kang 的最新快照计算一次计划。只有报告或没有动作时，不调用模型。
+
+1. 主控会话使用 Claude 通道的 DeepSeek 4.1 Flash（`claudeAgent`、`group/auto-deepseek-v4-1-flash[1m]`、`effort=high`）。Flash 调用 `--inspect` 读取本轮动作摘要，确认状态为 `ready` 且有可执行动作后，才委派一次。
+2. Gemini 4 Neon（`antigravity`、`gemini-4-neon`、`thought_level=high`）用 `--claim` 领取完整计划，按原顺序执行。领取时校验它是主控的活动子任务。
+3. 两步共用 180 秒有效期。主控模型不符、票据过期或执行结果不明时，停止本轮，等下轮重新观察。日志的 `sent` 仅表示主控收到请求，可用 `controllerRunId` 核对实际执行结果。
+
+可在受保护的 `~/.config/symphony-t3/poweragent/reconcile.json` 配置一个调度执行器备用模型：
+
+```json
+{
+  "executorFallback": {
+    "providerInstanceId": "codex",
+    "model": "gpt-6.1-sol",
+    "options": {"reasoningEffort": "high"}
+  }
+}
+```
+
+Neon 子任务明确因配额耗尽失败且尚未领取计划时，主控可用 `--fallback <执行票据> --failed-thread <原子任务ID>` 转交一次。命令核对原子任务归属、模型、失败回执及本轮领取命令，保留原计划与到期时间；备用子任务使用新票据领取。超时、认证错误、普通 HTTP 429、已领取、部分执行或结果不明均不切换。备用失败即停止，不再次转交。此配置只覆盖调度执行器，Issue Lead 仍使用各 Worker 的 `model_selection`。未配置时保持只使用 Neon。
+
 ## 手动构建
 
 开发环境需要 Erlang/OTP 28、Elixir `1.19.x`（由 `mise` 管理）和 Node.js（用于 `test/cli_smoke.mjs`）。
