@@ -6,7 +6,11 @@ defmodule SymphonyT3.Regression do
 
   @spec verify(Path.t() | nil, map()) :: :ok | {:error, :transition_not_allowed, String.t(), map()}
   def verify(root, issue) do
-    with {:ok, _identity, _review} <- check(root, issue, :handoff), do: :ok
+    if SymphonyT3.ManualQA.present?(root) do
+      SymphonyT3.ManualQA.verify(root, issue, System.user_home!())
+    else
+      with {:ok, _identity, _review} <- check(root, issue, :handoff), do: :ok
+    end
   end
 
   @spec wake_evidence(Path.t(), map(), map()) ::
