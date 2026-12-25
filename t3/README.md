@@ -196,7 +196,7 @@ t3:
 | 阶段 | 唯一写入方与要求 |
 | --- | --- |
 | `Merging → Test` | 原 Lead 核验实际合并提交，登记回归范围和版本。 |
-| `Test → QA` | 原 Lead 核对 Verifier 在指定真实环境执行的业务回归记录，确认运行版本与合并 SHA 一致、必测项全部通过，保留研发负责人。已有受控 `Test → Rework` 路径继续有效。 |
+| `Test → QA` | 原 Lead 核对 Verifier 在指定真实环境执行的业务回归记录，确认运行版本与合并 SHA 一致、必测项全部通过，保留研发负责人。仅经核准的[人工交接](QA-HANDOFF.md#人工交接)按复核范围判定，保留原始失败。已有受控 `Test → Rework` 路径继续有效。 |
 | `QA → Rework` | QA 任务确认失败归因于当前交付，记录脱敏证据。CLI 使用当前令牌查询 GitHub `viewer.login`，未配置或身份不符时拒绝。 |
 | `QA → Done` | 外部验收系统核对本轮全部证据，按完成关闭并回读 Issue 和看板。普通 CLI 禁止写入 Done，也不会关单。 |
 | `BLOCKED`、`NOT_RUN` 或无法归因 | 保持当前阶段，只记录原因。 |
@@ -218,7 +218,7 @@ CLI 校验当前状态、同一 Project 的事件 ID 和前一状态。事件陈
 
 #### 真实环境回归证据
 
-沿用 KOMP 的 `docs/testing/evidence-traceability.md` 归档，Verifier 在测试前冻结计划，运行时保存实际部署回读和脱敏业务附件。启用 QA 的 Lead 需同时更新交接指令，禁止用本地报告代填。交接命令检查以下字段。
+沿用 KOMP 的 `docs/testing/evidence-traceability.md` 归档，Verifier 在测试前冻结计划，运行时保存实际部署回读和脱敏业务附件。启用 QA 的 Lead 需同时更新交接指令，禁止用本地报告代填。完整通过路径的交接命令检查以下字段。
 
 - `manifest.json` 的 `schemaVersion` 为 1，`id` 为运行 ID，`candidate.dirty` 为 false。将计划、`runtime.json` 和业务证据登记在 `artifacts`，包含相对路径 `path`、字节数 `bytes` 和小写 `sha256`。不允许链接、越界或重复路径。
 - `plan.artifact` 及 `plan.sha256` 指向冻结计划。计划除原有 `schemaVersion: 1` 和 `cases` 外，记录 `issueRef`、`testEventId`、`mergedSha` 和目标 `instanceId`。至少有一个必测的 `business` 或 `browser` 业务场景。清单 `results` 必须逐项匹配计划的 ID 和证据层级，所有必测项均为 `passed`，并引用实际观察附件。
